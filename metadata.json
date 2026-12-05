@@ -1,0 +1,6 @@
+{
+  "name": "Voice Studio Cá Nhân",
+  "description": "Studio tạo giọng nói AI tiếng Việt tối giản với ElevenLabs và tối ưu văn nói tự nhiên bằng Gemini.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
