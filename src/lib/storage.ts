@@ -1,6 +1,7 @@
 import { LocalServerConfig, VoiceProfile, VoiceSettings } from "../types";
 
 const PROFILES_STORAGE_KEY = "voice_studio_profiles_v1";
+const GEMINI_SEEDED_KEY = "voice_studio_gemini_seeded_v1";
 const API_KEY_STORAGE_KEY = "voice_studio_elevenlabs_key_v1";
 const LOCAL_SERVER_STORAGE_KEY = "voice_studio_local_server_v1";
 
@@ -15,29 +16,49 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   speed: 1.0,
 };
 
+export const BUILTIN_GEMINI_PROFILES: VoiceProfile[] = [
+  {
+    id: "builtin-gemini-kore",
+    name: "Gemini - Kore (Nữ tự nhiên · Dùng ngay)",
+    voiceId: "Kore",
+    styleNote: "Giọng nữ rõ chữ, truyền cảm, dùng ngay không cần cài đặt thêm",
+    createdAt: 1733000010000,
+    engine: "gemini",
+  },
+  {
+    id: "builtin-gemini-puck",
+    name: "Gemini - Puck (Nam năng lượng · Dùng ngay)",
+    voiceId: "Puck",
+    styleNote: "Giọng nam trẻ trung, dứt khoát, hợp review và video ngắn",
+    createdAt: 1733000011000,
+    engine: "gemini",
+  },
+  {
+    id: "builtin-gemini-charon",
+    name: "Gemini - Charon (Nam trầm ấm · Dùng ngay)",
+    voiceId: "Charon",
+    styleNote: "Giọng nam trầm ổn, chậm rãi, hợp kể chuyện và podcast",
+    createdAt: 1733000012000,
+    engine: "gemini",
+  },
+];
+
 export const DEFAULT_VOICE_PROFILES: VoiceProfile[] = [
+  ...BUILTIN_GEMINI_PROFILES,
   {
     id: "preset-rachel",
-    name: "Giọng mẫu - Rachel (Tự nhiên)",
+    name: "ElevenLabs - Rachel (Đa ngôn ngữ)",
     voiceId: "21m00Tcm4TlvDq8ikWAM",
-    styleNote: "Trầm ấm, rõ chữ, phù hợp kể chuyện và đọc thuyết minh",
+    styleNote: "Trầm ấm, rõ chữ, cần ElevenLabs API Key",
     createdAt: 1733000000000,
     engine: "elevenlabs",
   },
   {
     id: "preset-adam",
-    name: "Giọng mẫu - Adam (Tin tức)",
+    name: "ElevenLabs - Adam (Tin tức)",
     voiceId: "pNInz6obpgDQGcFmaJgB",
-    styleNote: "Nam tính, dứt khoát, hợp đọc bản tin và giới thiệu sản phẩm",
+    styleNote: "Nam tính, dứt khoát, cần ElevenLabs API Key",
     createdAt: 1733000001000,
-    engine: "elevenlabs",
-  },
-  {
-    id: "preset-bella",
-    name: "Giọng mẫu - Bella (Nhẹ nhàng)",
-    voiceId: "EXAVITQu4vr4xnSDxMaL",
-    styleNote: "Mềm mại, giàu cảm xúc, hợp podcast và nội dung chia sẻ",
-    createdAt: 1733000002000,
     engine: "elevenlabs",
   },
 ];
@@ -47,13 +68,14 @@ export function loadVoiceProfiles(): VoiceProfile[] {
     const raw = window.localStorage.getItem(PROFILES_STORAGE_KEY);
     if (!raw) {
       window.localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(DEFAULT_VOICE_PROFILES));
+      window.localStorage.setItem(GEMINI_SEEDED_KEY, "1");
       return DEFAULT_VOICE_PROFILES;
     }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
       return DEFAULT_VOICE_PROFILES;
     }
-    return parsed
+    let normalized: VoiceProfile[] = parsed
       .filter(
         (item): item is VoiceProfile =>
           Boolean(item) &&
@@ -63,8 +85,24 @@ export function loadVoiceProfiles(): VoiceProfile[] {
       )
       .map((item) => ({
         ...item,
-        engine: item.engine === "local" ? "local" : "elevenlabs",
+        engine:
+          item.engine === "local"
+            ? "local"
+            : item.engine === "gemini"
+              ? "gemini"
+              : "elevenlabs",
       }));
+
+    // One-time seed built-in Gemini TTS profiles for returning users so TTS works out-of-the-box
+    const alreadySeeded = window.localStorage.getItem(GEMINI_SEEDED_KEY) === "1";
+    const hasGemini = normalized.some((p) => p.engine === "gemini");
+    if (!alreadySeeded && !hasGemini) {
+      normalized = [...BUILTIN_GEMINI_PROFILES, ...normalized];
+      window.localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(normalized));
+      window.localStorage.setItem(GEMINI_SEEDED_KEY, "1");
+    }
+
+    return normalized;
   } catch {
     return DEFAULT_VOICE_PROFILES;
   }

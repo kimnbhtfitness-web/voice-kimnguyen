@@ -1,6 +1,6 @@
 export type TabId = "tts" | "profiles" | "settings";
 
-export type TtsEngine = "elevenlabs" | "local";
+export type TtsEngine = "gemini" | "elevenlabs" | "local";
 export type LocalModelId = "xtts_v2" | "f5_tts";
 
 export interface VoiceProfile {

@@ -453,6 +453,10 @@ export function VoiceProfilesTab({
                         <span className="font-mono text-[#C8CDD6] truncate">
                           Local AI (Offline) · {profile.localSampleName || "Mẫu lưu cục bộ"}
                         </span>
+                      ) : profile.engine === "gemini" ? (
+                        <span className="font-mono text-[#C8CDD6] truncate">
+                          Gemini TTS (Sẵn dùng ngay) · Giọng {profile.voiceId}
+                        </span>
                       ) : (
                         <>
                           <span className="font-mono text-[#C8CDD6] truncate">
@@ -517,7 +521,7 @@ export function VoiceProfilesTab({
                           <Volume2 className="w-3.5 h-3.5 text-amber-400" />
                           <span>Dùng ngay</span>
                         </button>
-                        {profile.engine !== "local" && (
+                        {profile.engine !== "local" && profile.engine !== "gemini" && (
                           <button
                             type="button"
                             onClick={() => startEdit(profile)}

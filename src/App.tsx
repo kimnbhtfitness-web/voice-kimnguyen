@@ -265,17 +265,10 @@ export default function App() {
   };
 
   // Single primary header action
-  const hasAnyEngineReady = Boolean(apiKey.trim()) || localConnection.status === "connected";
-  const headerCtaLabel = !hasAnyEngineReady
-    ? "Cài đặt Local / API"
-    : activeTab === "tts"
-      ? "Nhân bản giọng"
-      : "Mở trình TTS";
+  const headerCtaLabel = activeTab === "tts" ? "Nhân bản giọng" : "Mở trình TTS";
 
   const handleHeaderCtaClick = () => {
-    if (!hasAnyEngineReady) {
-      setActiveTab("settings");
-    } else if (activeTab === "tts") {
+    if (activeTab === "tts") {
       setActiveTab("profiles");
     } else {
       setActiveTab("tts");

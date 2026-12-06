@@ -18,6 +18,7 @@ function getGeminiClient(): GoogleGenAI {
   }
   return new GoogleGenAI({
     apiKey,
+    apiVersion: "v1beta",
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
@@ -25,6 +26,8 @@ function getGeminiClient(): GoogleGenAI {
     },
   });
 }
+
+const VALID_GEMINI_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
 
 function mapElevenLabsError(status: number, rawBody: string): { code: string; message: string } {
   let detailStatus = "";
@@ -265,8 +268,113 @@ async function startServer() {
         });
       }
 
-      return res.status(500).json({
+      return res.status(errorObj?.status && errorObj.status >= 400 && errorObj.status < 600 ? errorObj.status : 500).json({
         error: "Không thể tối ưu văn bản lúc này. Vui lòng kiểm tra kết nối và thử lại.",
+        statusCode: errorObj?.status || 500,
+      });
+    }
+  });
+
+  // 1b. Built-in Gemini Text-to-Speech (zero external setup required)
+  app.post("/api/gemini/tts", async (req, res) => {
+    try {
+      const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+      const voiceNameRaw = typeof req.body?.voiceName === "string" ? req.body.voiceName.trim() : "Kore";
+      const styleNote = typeof req.body?.styleNote === "string" ? req.body.styleNote.trim() : "";
+      const speed = Number(req.body?.speed ?? 1.0);
+
+      if (!text) {
+        return res.status(400).json({
+          error: "Vui lòng nhập văn bản cần chuyển đổi thành giọng nói.",
+        });
+      }
+
+      if (text.length > 5000) {
+        return res.status(400).json({
+          error: "Văn bản quá dài cho mỗi lần đọc bằng Gemini TTS (tối đa 5.000 ký tự).",
+        });
+      }
+
+      const voiceName = VALID_GEMINI_VOICES.has(voiceNameRaw) ? voiceNameRaw : "Kore";
+      const paceHint =
+        speed <= 0.85
+          ? "Nói chậm rãi, rõ ràng từng chữ."
+          : speed >= 1.12
+            ? "Nói nhanh vừa phải, năng lượng, dứt khoát."
+            : "Nói với tốc độ tự nhiên, mạch lạc.";
+
+      const combinedStyle = [
+        "Giọng tiếng Việt tự nhiên, truyền cảm, phát âm chuẩn.",
+        styleNote,
+        paceHint,
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      const ttsAi = getGeminiClient();
+      const response = await ttsAi.models.generateContent({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text,
+                speechMetadata: {
+                  style: combinedStyle,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+      });
+
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Audio) {
+        return res.status(502).json({
+          error: "Gemini TTS không trả về dữ liệu âm thanh. Vui lòng thử lại.",
+        });
+      }
+
+      const wavBuffer = Buffer.from(base64Audio, "base64");
+      res.setHeader("Content-Type", "audio/wav");
+      res.setHeader("Content-Length", String(wavBuffer.length));
+      res.setHeader("Cache-Control", "no-store");
+      return res.send(wavBuffer);
+    } catch (err: unknown) {
+      const errorObj = err as { message?: string; status?: number };
+      const msg = errorObj?.message || "";
+      console.error("[/api/gemini/tts] Error:", msg);
+
+      if (msg === "MISSING_GEMINI_KEY") {
+        return res.status(503).json({
+          error: "Chưa cấu hình GEMINI_API_KEY trong môi trường máy chủ (Settings > Secrets).",
+        });
+      }
+
+      if (msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || errorObj?.status === 403) {
+        return res.status(403).json({
+          error: "Khóa Gemini API chưa có quyền truy cập hoặc không hợp lệ. Vui lòng kiểm tra trong Settings > Secrets.",
+        });
+      }
+
+      if (msg.includes("RESOURCE_EXHAUSTED") || errorObj?.status === 429) {
+        return res.status(429).json({
+          error: "Đã vượt giới hạn lượt gọi Gemini TTS. Vui lòng đợi một lát rồi thử lại.",
+        });
+      }
+
+      return res.status(errorObj?.status && errorObj.status >= 400 && errorObj.status < 600 ? errorObj.status : 500).json({
+        error: "Không thể tạo âm thanh bằng Gemini TTS lúc này. Vui lòng thử lại.",
+        statusCode: errorObj?.status || 500,
       });
     }
   });

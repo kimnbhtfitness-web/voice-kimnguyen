@@ -82,6 +82,7 @@ export function TtsWorkspace({
   );
 
   const isLocalProfile = selectedProfile?.engine === "local";
+  const isGeminiProfile = selectedProfile?.engine === "gemini";
 
   const activeRecording = useMemo(
     () => recordings.find((r) => r.id === activeRecordingId) || recordings[0] || null,
@@ -253,6 +254,67 @@ export function TtsWorkspace({
     }
   };
 
+  const handleGenerateGeminiAudio = async (trimmed: string, profile: VoiceProfile) => {
+    setIsGenerating(true);
+    setStatusNotice(null);
+
+    try {
+      const response = await fetch("/api/gemini/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: trimmed,
+          voiceName: profile.voiceId || "Kore",
+          styleNote: profile.styleNote || "",
+          speed: settings.speed,
+        }),
+      });
+
+      if (!response.ok) {
+        let errorMessage = "Không thể tạo âm thanh bằng Gemini TTS lúc này.";
+        try {
+          const errData = await response.json();
+          errorMessage = errData?.error || errorMessage;
+        } catch {
+          // Keep fallback message
+        }
+        setStatusNotice({ type: "error", message: errorMessage });
+        return;
+      }
+
+      const audioBlob = await response.blob();
+      const audioUrl = URL.createObjectURL(audioBlob);
+      const id = `rec-gemini-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const newRecording: RecordingItem = {
+        id,
+        audioUrl,
+        text: trimmed,
+        voiceName: profile.name,
+        voiceId: profile.voiceId,
+        createdAt: Date.now(),
+        settings: { ...settings },
+        charCount: trimmed.length,
+        format: "wav",
+        engine: "gemini",
+      };
+
+      onAddRecording(newRecording);
+      setAutoPlayKey(id);
+      setStatusNotice({
+        type: "success",
+        message: "Đã tạo âm thanh thành công bằng Gemini TTS tích hợp sẵn. Bạn có thể nghe thử hoặc tải xuống (.wav).",
+      });
+    } catch {
+      setStatusNotice({
+        type: "error",
+        message: "Mất kết nối máy chủ khi tạo âm thanh bằng Gemini TTS. Vui lòng thử lại.",
+      });
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
   const handleGenerateAudio = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -270,6 +332,11 @@ export function TtsWorkspace({
         actionTab: "profiles",
         actionLabel: "Tạo Hồ Sơ Giọng",
       });
+      return;
+    }
+
+    if (selectedProfile.engine === "gemini") {
+      await handleGenerateGeminiAudio(trimmed, selectedProfile);
       return;
     }
 
@@ -626,7 +693,11 @@ export function TtsWorkspace({
               >
                 {profiles.map((profile) => (
                   <option key={profile.id} value={profile.id} className="bg-[#12151C] text-[#F1F3F5]">
-                    {profile.engine === "local" ? `[Offline] ${profile.name}` : profile.name}
+                    {profile.engine === "local"
+                      ? `[Offline] ${profile.name}`
+                      : profile.engine === "gemini"
+                        ? `[Gemini] ${profile.name}`
+                        : profile.name}
                   </option>
                 ))}
               </select>
@@ -634,11 +705,13 @@ export function TtsWorkspace({
               {selectedProfile && (
                 <div className="pt-1 flex flex-col gap-1 text-xs">
                   <div className="flex items-center justify-between text-[#858E9E]">
-                    <span>{isLocalProfile ? "Động cơ" : "Voice ID"}</span>
+                    <span>{isLocalProfile || isGeminiProfile ? "Động cơ" : "Voice ID"}</span>
                     <span className="font-mono text-[#C8CDD6] truncate max-w-[210px]">
                       {isLocalProfile
                         ? `Local (${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"})`
-                        : selectedProfile.voiceId}
+                        : isGeminiProfile
+                          ? `Gemini TTS (${selectedProfile.voiceId})`
+                          : selectedProfile.voiceId}
                     </span>
                   </div>
                   {selectedProfile.styleNote && (
@@ -682,7 +755,7 @@ export function TtsWorkspace({
             </button>
           </div>
 
-          {!isLocalProfile && (
+          {!isLocalProfile && !isGeminiProfile && (
             <>
               {/* Stability */}
               <div className="flex flex-col gap-2">
@@ -822,7 +895,9 @@ export function TtsWorkspace({
           <p className="text-[11px] text-[#788191] text-center font-mono">
             {isLocalProfile
               ? `${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} · Offline GPU · WAV`
-              : "eleven_multilingual_v2 · MP3"}
+              : isGeminiProfile
+                ? "gemini-3.8-flash-lite-tts · Dùng ngay · WAV"
+                : "eleven_multilingual_v2 · MP3"}
           </p>
         </div>
       </aside>
