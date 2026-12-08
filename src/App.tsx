@@ -157,7 +157,7 @@ export default function App() {
     } catch {
       setLocalConnection({
         status: "error",
-        errorMessage: `Chưa kết nối được tới ${normalized}. Hãy đảm bảo bạn đã tải và chạy "python local_voice_server.py" trên máy tính cá nhân.`,
+        errorMessage: `Chưa kết nối được tới ${normalized}. Hãy đảm bảo bạn đã tải và chạy "python local_voice_server_v1_5.py" trên máy tính cá nhân.`,
         lastCheckedAt: Date.now(),
       });
     } finally {
@@ -385,6 +385,7 @@ export default function App() {
               profiles={profiles}
               selectedProfileId={selectedProfileId}
               apiKey={apiKey}
+              localServerUrl={localConfig.url}
               isLocalServerConnected={localConnection.status === "connected"}
               onAddProfile={handleAddProfile}
               onUpdateProfile={handleUpdateProfile}

@@ -16,26 +16,35 @@ transformers>=4.43.0
 `;
 
 export const LOCAL_VOICE_SERVER_PY = `"""
-Voice Studio Ca Nhan — Local Offline AI Voice Cloning Server (v1.3 - Ho tro chuan tieng Viet viXTTS & F5-TTS)
-Ho tro chay hoan toan offline tren GPU/CPU ca nhan, tu dong tai checkpoint tieng Viet capleaf/viXTTS.
+Voice Studio Ca Nhan — Local Offline AI Voice Cloning & Training Server (v1.5)
+Tinh nang moi v1.5:
+  - Huan luyen ho so giong da mau (POST /train-voice): nhan nhieu doan thu (3-8 doan),
+    loc nhieu + cat khoang lang + chuan hoa am luong bang FFmpeg, trich xuat dac trung da ngu dieu
+    va luu vinh vien tep giong da huan luyen (.pt) trong thu muc trained_voices/
+  - Tang manh do giong giong that nho tong hop conditioning latents tu nhieu mau + sound_norm_refs=True
+  - Ho tro chay tren luong rieng, theo doi tien do thoi gian thuc (GET /status), chong treo vo han
 
 Cach chay nhanh:
   1. Cai Python 3.10 hoac 3.11 + FFmpeg
   2. pip install -r requirements-local.txt
-  3. python local_voice_server_v1_3.py
+  3. python local_voice_server_v1_5.py
   4. Quay lai Voice Studio Ca Nhan -> Tab Cai Dat API -> Local AI -> Thu ket noi ngay
 """
 
+import asyncio
+import hashlib
 import inspect
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import traceback
 import types
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 import soundfile as sf
@@ -59,7 +68,7 @@ try:
 except Exception:
     pass
 
-app = FastAPI(title="Voice Studio Local AI Server", version="1.3.0")
+app = FastAPI(title="Voice Studio Local AI Server", version="1.5.0")
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -97,9 +106,39 @@ async def http_exception_with_cors(_request: Request, exc: HTTPException):
 
 
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-MODEL_CACHE_DIR = Path(__file__).resolve().parent / "models_cache"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_CACHE_DIR = BASE_DIR / "models_cache"
+TRAINED_VOICES_DIR = BASE_DIR / "trained_voices"
+TRAINED_VOICES_DIR.mkdir(parents=True, exist_ok=True)
+
 _vixtts_bundle = None
 _f5_model = None
+_speaker_cache = {}
+_synth_lock = threading.Lock()
+
+_job_state = {
+    "busy": False,
+    "stage": "idle",
+    "message": "San sang nhan yeu cau.",
+    "chunkIndex": 0,
+    "chunkTotal": 0,
+    "tokensGenerated": 0,
+    "maxTokens": 0,
+    "startedAt": 0.0,
+    "lastError": None,
+}
+
+
+def _set_job(stage: str, message: str, **extra):
+    _job_state["stage"] = stage
+    _job_state["message"] = message
+    for k, v in extra.items():
+        _job_state[k] = v
+
+
+def _safe_voice_id(raw_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", (raw_id or "").strip())
+    return cleaned[:80]
 
 
 def detect_available_models():
@@ -117,10 +156,19 @@ def detect_available_models():
     return available
 
 
-def split_vietnamese_chunks(text: str, max_chars: int = 220):
+def split_vietnamese_chunks(text: str, max_chars: int = 180):
     cleaned = re.sub(r"\\s+", " ", text).strip()
+    if not cleaned:
+        return []
+
+    def _ensure_punct(s: str) -> str:
+        s = s.strip()
+        if s and not re.search(r"[.!?…]$", s):
+            return s + "."
+        return s
+
     if len(cleaned) <= max_chars:
-        return [cleaned]
+        return [_ensure_punct(cleaned)]
 
     sentences = re.split(r"(?<=[.!?…])\\s+", cleaned)
     chunks = []
@@ -133,7 +181,7 @@ def split_vietnamese_chunks(text: str, max_chars: int = 220):
             current = f"{current} {sent}".strip()
         else:
             if current:
-                chunks.append(current)
+                chunks.append(_ensure_punct(current))
             if len(sent) <= max_chars:
                 current = sent
             else:
@@ -144,22 +192,58 @@ def split_vietnamese_chunks(text: str, max_chars: int = 220):
                         sub = f"{sub} {p}".strip()
                     else:
                         if sub:
-                            chunks.append(sub)
+                            chunks.append(_ensure_punct(sub))
                         sub = p
                 current = sub
     if current:
-        chunks.append(current)
-    return chunks or [cleaned]
+        chunks.append(_ensure_punct(current))
+    return chunks or [_ensure_punct(cleaned)]
 
 
-def convert_to_wav_24k(input_bytes: bytes, original_name: str, work_dir: Path) -> Path:
+def convert_to_clean_wav_24k(
+    input_bytes: bytes,
+    original_name: str,
+    work_dir: Path,
+    index: int = 0,
+    studio_clean: bool = True,
+) -> Path:
     suffix = Path(original_name or "sample.webm").suffix.lower() or ".webm"
-    raw_path = work_dir / f"input{suffix}"
-    wav_path = work_dir / "speaker.wav"
+    raw_path = work_dir / f"input_{index}{suffix}"
+    wav_path = work_dir / f"speaker_{index}.wav"
     raw_path.write_bytes(input_bytes)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
+        # 1. Thu loc tap am nhe + cat khoang lang dau/cuoi + chuan hoa am luong de giong mau ro net nhat
+        if studio_clean:
+            clean_filter = (
+                "highpass=f=75,"
+                "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-42dB,"
+                "areverse,"
+                "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-42dB,"
+                "areverse,"
+                "loudnorm=I=-16:TP=-1.5:LRA=11"
+            )
+            cmd_clean = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(raw_path),
+                "-af",
+                clean_filter,
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ]
+            res_clean = subprocess.run(cmd_clean, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res_clean.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 8000:
+                return wav_path
+
+        # 2. Fallback chuyen WAV 24kHz tieu chuan
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -169,6 +253,8 @@ def convert_to_wav_24k(input_bytes: bytes, original_name: str, work_dir: Path) -
             "1",
             "-ar",
             "24000",
+            "-c:a",
+            "pcm_s16le",
             str(wav_path),
         ]
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -193,7 +279,7 @@ def convert_to_wav_24k(input_bytes: bytes, original_name: str, work_dir: Path) -
 
 
 def _patch_gpt_inference_compat(model):
-    """Va loi tuong thich past_key_values / get_seq_length giua coqui-tts va moi ban transformers (4.43 - 5.x)."""
+    """Va loi tuong thich past_key_values / get_seq_length + theo doi tien do token + chong treo."""
     gpt_mod = getattr(model, "gpt", None)
     gpt_inf = getattr(gpt_mod, "gpt_inference", None)
     if gpt_inf is None:
@@ -211,6 +297,7 @@ def _patch_gpt_inference_compat(model):
     )
     out_sig = inspect.signature(_CausalLMOutput.__init__)
     out_param_names = set(out_sig.parameters.keys())
+    stop_audio_token = getattr(gpt_mod, "stop_audio_token", None)
 
     def _get_past_len(pkv) -> int:
         if pkv is None:
@@ -227,6 +314,8 @@ def _patch_gpt_inference_compat(model):
         return 0
 
     gpt_inf.kv_cache = True
+    gpt_inf._vs_step_count = 0
+    gpt_inf._vs_max_tokens = 300
     if getattr(gpt_inf, "config", None) is not None:
         gpt_inf.config.use_cache = True
     if getattr(gpt_inf, "transformer", None) is not None and getattr(gpt_inf.transformer, "config", None) is not None:
@@ -299,6 +388,7 @@ def _patch_gpt_inference_compat(model):
         past_len = _get_past_len(past_key_values)
 
         if past_len == 0:
+            self._vs_step_count = 0
             if input_ids.shape[1] > prefix_len:
                 gen_inputs = input_ids[:, prefix_len:]
             else:
@@ -323,6 +413,15 @@ def _patch_gpt_inference_compat(model):
                 attention_mask = torch.cat([prefix_mask, attention_mask], dim=1)
                 position_ids = None
         else:
+            self._vs_step_count = int(getattr(self, "_vs_step_count", 0)) + 1
+            step_now = self._vs_step_count
+            max_toks = int(getattr(self, "_vs_max_tokens", 300))
+            _job_state["tokensGenerated"] = step_now
+            _job_state["maxTokens"] = max_toks
+            if step_now == 1 or step_now % 15 == 0:
+                print(f"[viXTTS] Dang sinh am thanh: {step_now}/{max_toks} token...")
+                _job_state["message"] = f"Dang sinh am thanh: {step_now}/{max_toks} token ({DEVICE.upper()})"
+
             emb = self.embeddings(input_ids)
             pos_idx = max(0, past_len - prefix_len)
             emb = emb + self.pos_embedding.get_fixed_embedding(pos_idx, input_ids.device)
@@ -359,6 +458,16 @@ def _patch_gpt_inference_compat(model):
         hidden_states = transformer_outputs[0]
         lm_logits = self.lm_head(hidden_states)
 
+        max_toks = int(getattr(self, "_vs_max_tokens", 300))
+        if (
+            stop_audio_token is not None
+            and int(getattr(self, "_vs_step_count", 0)) >= max_toks
+            and stop_audio_token < lm_logits.shape[-1]
+        ):
+            lm_logits = lm_logits.clone()
+            lm_logits[:, -1, :] = -1e4
+            lm_logits[:, -1, int(stop_audio_token)] = 1e4
+
         if not return_dict:
             return (lm_logits,) + transformer_outputs[1:]
 
@@ -375,7 +484,7 @@ def _patch_gpt_inference_compat(model):
 
     gpt_inf.prepare_inputs_for_generation = types.MethodType(_safe_prepare_inputs_for_generation, gpt_inf)
     gpt_inf.forward = types.MethodType(_safe_forward, gpt_inf)
-    print("[viXTTS] Da kich hoat ban va tuong thich GPT2InferenceModel (past_key_values/DynamicCache).")
+    print("[viXTTS] Da kich hoat ban va GPT2InferenceModel v1.5 (da mau + chong treo + theo doi token).")
 
 
 def get_vixtts():
@@ -384,6 +493,7 @@ def get_vixtts():
     if _vixtts_bundle is not None:
         return _vixtts_bundle
 
+    _set_job("loading_model", "Dang tai mo hinh viXTTS vao RAM (lan dau mat 20-40 giay)...")
     from huggingface_hub import snapshot_download
     from TTS.tts.configs.xtts_config import XttsConfig
     from TTS.tts.models.xtts import Xtts
@@ -412,7 +522,6 @@ def get_vixtts():
         config.model_args.kv_cache = True
     model = Xtts.init_from_config(config)
 
-    # Tuong thich PyTorch 2.6+ (mac dinh weights_only=True chan checkpoint XTTS cu)
     orig_torch_load = torch.load
 
     def _compat_load(*args, **kwargs):
@@ -434,7 +543,6 @@ def get_vixtts():
     model.eval()
     _patch_gpt_inference_compat(model)
 
-    # Bao dam tuong thich ma ngon ngu 'vi' tren moi ban coqui-tts tu PyPI
     if hasattr(config, "languages") and isinstance(config.languages, list) and "vi" not in config.languages:
         config.languages.append("vi")
     tok = getattr(model, "tokenizer", None)
@@ -464,6 +572,7 @@ def get_f5():
     if _f5_model is not None:
         return _f5_model
 
+    _set_job("loading_model", "Dang tai mo hinh F5-TTS tieng Viet...")
     from f5_tts.api import F5TTS
     from huggingface_hub import hf_hub_download
 
@@ -485,16 +594,333 @@ def get_f5():
     return _f5_model
 
 
+def _extract_and_save_voice_profile(
+    vixtts,
+    wav_paths: List[Path],
+    trained_voice_id: str = "",
+):
+    """Trich xuat dac trung giong tu nhieu mau (da ngu dieu) va luu tep .pt vinh vien."""
+    _set_job(
+        "extracting_voice",
+        f"Dang huan luyen dac trung giong tu {len(wav_paths)} mau am thanh...",
+    )
+    gpt_cond_latent, speaker_embedding = vixtts.get_conditioning_latents(
+        audio_path=[str(p) for p in wav_paths],
+        gpt_cond_len=30,
+        gpt_cond_chunk_len=6,
+        max_ref_length=60,
+        sound_norm_refs=True,
+    )
+    safe_id = _safe_voice_id(trained_voice_id)
+    if safe_id:
+        out_pt = TRAINED_VOICES_DIR / f"{safe_id}.pt"
+        torch.save(
+            {
+                "gpt_cond_latent": gpt_cond_latent.detach().cpu(),
+                "speaker_embedding": speaker_embedding.detach().cpu(),
+                "sample_count": len(wav_paths),
+                "trained_at": time.time(),
+            },
+            str(out_pt),
+        )
+        print(f"[TrainVoice] Da luu ho so giong huan luyen tai: {out_pt} ({len(wav_paths)} mau).")
+    return gpt_cond_latent, speaker_embedding
+
+
+def _load_saved_voice_profile(trained_voice_id: str):
+    safe_id = _safe_voice_id(trained_voice_id)
+    if not safe_id:
+        return None
+    pt_path = TRAINED_VOICES_DIR / f"{safe_id}.pt"
+    if not pt_path.exists():
+        return None
+    try:
+        data = torch.load(str(pt_path), map_location=DEVICE, weights_only=False)
+        return data["gpt_cond_latent"].to(DEVICE), data["speaker_embedding"].to(DEVICE)
+    except Exception as exc:
+        print(f"[TrainVoice] Khong doc duoc tep {pt_path}: {exc}")
+        return None
+
+
+def _run_train_voice_sync(
+    voice_id: str,
+    samples_payload: List[tuple],
+) -> dict:
+    with _synth_lock:
+        t0 = time.time()
+        _job_state.update(
+            {
+                "busy": True,
+                "stage": "converting_audio",
+                "message": f"Dang lam sach va chuan hoa {len(samples_payload)} mau giong...",
+                "chunkIndex": 0,
+                "chunkTotal": len(samples_payload),
+                "tokensGenerated": 0,
+                "maxTokens": 0,
+                "startedAt": t0,
+                "lastError": None,
+            }
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                work_dir = Path(tmp)
+                wav_paths: List[Path] = []
+                total_duration = 0.0
+                for idx, (raw_bytes, fname) in enumerate(samples_payload):
+                    wav_p = convert_to_clean_wav_24k(raw_bytes, fname, work_dir, index=idx, studio_clean=True)
+                    wav_paths.append(wav_p)
+                    try:
+                        info = sf.info(str(wav_p))
+                        total_duration += float(info.duration)
+                    except Exception:
+                        pass
+
+                vixtts, _cfg = get_vixtts()
+                gpt_cond_latent, speaker_embedding = _extract_and_save_voice_profile(
+                    vixtts, wav_paths, trained_voice_id=voice_id
+                )
+                safe_id = _safe_voice_id(voice_id)
+                if safe_id:
+                    _speaker_cache[f"trained:{safe_id}"] = (gpt_cond_latent, speaker_embedding)
+
+                elapsed = round(time.time() - t0, 1)
+                _set_job("idle", f"Da huan luyen xong ho so giong ({len(wav_paths)} mau, {total_duration:.0f}s).")
+                return {
+                    "ok": True,
+                    "trainedVoiceId": safe_id,
+                    "sampleCount": len(wav_paths),
+                    "totalDurationSec": round(total_duration, 1),
+                    "elapsedSec": elapsed,
+                }
+        except HTTPException as he:
+            _job_state["lastError"] = str(he.detail)
+            _set_job("error", str(he.detail))
+            raise
+        except Exception as exc:
+            traceback.print_exc()
+            _job_state["lastError"] = str(exc)
+            _set_job("error", f"Loi khi huan luyen ho so giong: {exc}")
+            raise HTTPException(status_code=500, detail=f"Loi khi huan luyen ho so giong: {exc}")
+        finally:
+            _job_state["busy"] = False
+
+
+def _run_synthesis_sync(
+    clean_text: str,
+    model_name: str,
+    language: str,
+    clamped_speed: float,
+    ref_text: str,
+    trained_voice_id: str,
+    samples_payload: List[tuple],
+) -> bytes:
+    with _synth_lock:
+        t0 = time.time()
+        _job_state.update(
+            {
+                "busy": True,
+                "stage": "converting_audio",
+                "message": "Dang chuan bi ho so giong noi...",
+                "chunkIndex": 0,
+                "chunkTotal": 0,
+                "tokensGenerated": 0,
+                "maxTokens": 0,
+                "startedAt": t0,
+                "lastError": None,
+            }
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                work_dir = Path(tmp)
+                out_wav = work_dir / "output.wav"
+
+                if model_name == "f5_tts":
+                    if not samples_payload:
+                        raise HTTPException(status_code=400, detail="F5-TTS can it nhat 1 tep mau giong.")
+                    ref_wav = convert_to_clean_wav_24k(
+                        samples_payload[0][0], samples_payload[0][1], work_dir, index=0, studio_clean=True
+                    )
+                    try:
+                        f5 = get_f5()
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Chua cai dat hoac loi tai F5-TTS ({exc}). Chay: pip install f5-tts",
+                        )
+
+                    _set_job("generating_tokens", "Dang tong hop giong doc bang F5-TTS...")
+                    f5.infer(
+                        ref_file=str(ref_wav),
+                        ref_text=ref_text.strip(),
+                        gen_text=clean_text,
+                        file_wave=str(out_wav),
+                        speed=clamped_speed,
+                    )
+                else:
+                    try:
+                        vixtts, _cfg = get_vixtts()
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Loi khoi tao viXTTS ({exc}). Hay chay: pip install -r requirements-local.txt",
+                        )
+
+                    safe_id = _safe_voice_id(trained_voice_id)
+                    cond_pair = None
+
+                    # 1. Uu tien dung ho so giong da huan luyen (.pt) trong RAM hoac tren o cung
+                    if safe_id and f"trained:{safe_id}" in _speaker_cache:
+                        cond_pair = _speaker_cache[f"trained:{safe_id}"]
+                        print(f"[viXTTS] Dung ho so giong da huan luyen trong RAM ({safe_id}).")
+                    elif safe_id:
+                        loaded = _load_saved_voice_profile(safe_id)
+                        if loaded is not None:
+                            cond_pair = loaded
+                            _speaker_cache[f"trained:{safe_id}"] = loaded
+                            print(f"[viXTTS] Da nap ho so giong da huan luyen tu dia ({safe_id}.pt).")
+
+                    # 2. Neu chua huan luyen truoc, lam sach tat ca mau gui len, trich xuat & luu .pt luon
+                    if cond_pair is None:
+                        if not samples_payload:
+                            raise HTTPException(status_code=400, detail="Thieu tep mau giong noi.")
+                        hasher = hashlib.sha256()
+                        for raw_b, _fn in samples_payload:
+                            hasher.update(raw_b)
+                        sample_hash = hasher.hexdigest()
+
+                        if sample_hash in _speaker_cache:
+                            cond_pair = _speaker_cache[sample_hash]
+                            print("[viXTTS] Dung bo nho dem dac trung giong mau.")
+                        else:
+                            wav_paths = [
+                                convert_to_clean_wav_24k(raw_b, fname, work_dir, index=i, studio_clean=True)
+                                for i, (raw_b, fname) in enumerate(samples_payload)
+                            ]
+                            cond_pair = _extract_and_save_voice_profile(
+                                vixtts, wav_paths, trained_voice_id=safe_id
+                            )
+                            if len(_speaker_cache) >= 8:
+                                _speaker_cache.clear()
+                            _speaker_cache[sample_hash] = cond_pair
+                            if safe_id:
+                                _speaker_cache[f"trained:{safe_id}"] = cond_pair
+
+                    gpt_cond_latent, speaker_embedding = cond_pair
+                    chunks = split_vietnamese_chunks(clean_text, max_chars=160 if DEVICE == "cpu" else 220)
+                    wav_segments = []
+                    pause_samples = np.zeros(int(24000 * 0.18), dtype=np.float32)
+                    gpt_inf = getattr(getattr(vixtts, "gpt", None), "gpt_inference", None)
+
+                    for idx, chunk in enumerate(chunks):
+                        dynamic_max = max(90, min(380, int(len(chunk) * 4.5 + 40)))
+                        if gpt_inf is not None:
+                            gpt_inf._vs_max_tokens = dynamic_max
+                            gpt_inf._vs_step_count = 0
+                        _set_job(
+                            "generating_tokens",
+                            f"Dang doc doan {idx + 1}/{len(chunks)} ({DEVICE.upper()})...",
+                            chunkIndex=idx + 1,
+                            chunkTotal=len(chunks),
+                            tokensGenerated=0,
+                            maxTokens=dynamic_max,
+                        )
+                        print(f"[viXTTS] Dang doc doan {idx + 1}/{len(chunks)} (toi da {dynamic_max} token): {chunk}")
+                        t_chunk = time.time()
+                        out = vixtts.inference(
+                            text=chunk,
+                            language=language or "vi",
+                            gpt_cond_latent=gpt_cond_latent,
+                            speaker_embedding=speaker_embedding,
+                            speed=clamped_speed,
+                            temperature=0.25,
+                            repetition_penalty=5.0,
+                            top_k=30,
+                            top_p=0.82,
+                        )
+                        seg = np.asarray(out["wav"], dtype=np.float32)
+                        if seg.size == 0 or not np.isfinite(seg).all():
+                            raise RuntimeError("Mo hinh tra ve du lieu am thanh rong hoac khong hop le.")
+                        steps_used = getattr(gpt_inf, "_vs_step_count", 0) if gpt_inf is not None else 0
+                        print(f"[viXTTS] Xong doan {idx + 1}/{len(chunks)} ({steps_used} token trong {time.time() - t_chunk:.1f}s).")
+                        wav_segments.append(seg)
+                        if idx < len(chunks) - 1:
+                            wav_segments.append(pause_samples)
+
+                    _set_job("writing_wav", "Dang dong goi tep am thanh WAV...")
+                    full_wav = np.concatenate(wav_segments) if wav_segments else np.zeros(2400, dtype=np.float32)
+                    sf.write(str(out_wav), full_wav, 24000)
+
+                if not out_wav.exists():
+                    raise HTTPException(status_code=500, detail="Mo hinh khong tao ra tep am thanh.")
+
+                wav_bytes = out_wav.read_bytes()
+                print(f"[TTS] Hoan thanh sau {time.time() - t0:.1f}s! Kich thuoc file WAV: {len(wav_bytes)} bytes.")
+                _set_job("idle", "Hoan thanh tao am thanh.")
+                return wav_bytes
+        except HTTPException as he:
+            _job_state["lastError"] = str(he.detail)
+            _set_job("error", str(he.detail))
+            raise
+        except Exception as exc:
+            traceback.print_exc()
+            _job_state["lastError"] = str(exc)
+            _set_job("error", f"Loi khi tong hop giong doc tren may Local: {exc}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Loi khi tong hop giong doc tren may Local: {exc}",
+            )
+        finally:
+            _job_state["busy"] = False
+
+
 @app.get("/health")
 def health():
     models = detect_available_models()
     gpu_name = torch.cuda.get_device_name(0) if DEVICE == "cuda" else DEVICE.upper()
+    trained_ids = [p.stem for p in TRAINED_VOICES_DIR.glob("*.pt")]
     return {
         "ok": True,
-        "version": "1.3.0",
+        "version": "1.5.0",
         "device": gpu_name,
+        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
         "models": models,
+        "trainedVoices": trained_ids,
+        "busy": bool(_job_state["busy"]),
     }
+
+
+@app.get("/status")
+def status():
+    elapsed = round(time.time() - _job_state["startedAt"], 1) if _job_state["busy"] and _job_state["startedAt"] else 0.0
+    return {
+        "busy": bool(_job_state["busy"]),
+        "stage": _job_state["stage"],
+        "message": _job_state["message"],
+        "chunkIndex": _job_state["chunkIndex"],
+        "chunkTotal": _job_state["chunkTotal"],
+        "tokensGenerated": _job_state["tokensGenerated"],
+        "maxTokens": _job_state["maxTokens"],
+        "elapsedSec": elapsed,
+        "lastError": _job_state["lastError"],
+    }
+
+
+@app.post("/train-voice")
+async def train_voice_local(
+    voice_id: str = Form(...),
+    speaker_wav: List[UploadFile] = File(...),
+):
+    samples_payload = []
+    for f in speaker_wav:
+        data = await f.read()
+        if data:
+            samples_payload.append((data, f.filename or "sample.webm"))
+    if not samples_payload:
+        raise HTTPException(status_code=400, detail="Can it nhat 1 tep mau am thanh de huan luyen ho so giong.")
+
+    print(f"[TrainVoice] Bat dau huan luyen ho so giong '{voice_id}' tu {len(samples_payload)} mau...")
+    result = await asyncio.to_thread(_run_train_voice_sync, voice_id, samples_payload)
+    return JSONResponse(content=result, headers=CORS_HEADERS)
 
 
 @app.post("/tts")
@@ -504,106 +930,41 @@ async def synthesize_local(
     language: str = Form("vi"),
     speed: float = Form(1.0),
     ref_text: Optional[str] = Form(""),
-    speaker_wav: UploadFile = File(...),
+    trained_voice_id: Optional[str] = Form(""),
+    speaker_wav: Optional[List[UploadFile]] = File(None),
 ):
     clean_text = text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Thieu noi dung van ban can doc.")
 
-    sample_bytes = await speaker_wav.read()
-    if not sample_bytes:
-        raise HTTPException(status_code=400, detail="Thieu tep mau giong noi.")
+    samples_payload = []
+    if speaker_wav:
+        for f in speaker_wav:
+            data = await f.read()
+            if data:
+                samples_payload.append((data, f.filename or "sample.webm"))
 
     clamped_speed = max(0.7, min(1.2, float(speed)))
-    print(f"[TTS] Dang tao am thanh ({model}) cho {len(clean_text)} ky tu...")
+    print(f"[TTS] Nhan yeu cau ({model}) cho {len(clean_text)} ky tu ({len(samples_payload)} mau)...")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        work_dir = Path(tmp)
-        ref_wav = convert_to_wav_24k(sample_bytes, speaker_wav.filename or "sample.webm", work_dir)
-        out_wav = work_dir / "output.wav"
-
-        try:
-            if model == "f5_tts":
-                try:
-                    f5 = get_f5()
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Chua cai dat hoac loi tai F5-TTS ({exc}). Chay: pip install f5-tts",
-                    )
-
-                f5.infer(
-                    ref_file=str(ref_wav),
-                    ref_text=(ref_text or "").strip(),
-                    gen_text=clean_text,
-                    file_wave=str(out_wav),
-                    speed=clamped_speed,
-                )
-            else:
-                try:
-                    vixtts, _cfg = get_vixtts()
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Loi khoi tao viXTTS ({exc}). Hay chay: pip install -r requirements-local.txt",
-                    )
-
-                gpt_cond_latent, speaker_embedding = vixtts.get_conditioning_latents(
-                    audio_path=[str(ref_wav)],
-                    gpt_cond_len=30,
-                    max_ref_length=60,
-                    sound_norm_refs=False,
-                )
-
-                chunks = split_vietnamese_chunks(clean_text, max_chars=220)
-                wav_segments = []
-                pause_samples = np.zeros(int(24000 * 0.18), dtype=np.float32)
-
-                for idx, chunk in enumerate(chunks):
-                    print(f"[viXTTS] Dang doc doan {idx + 1}/{len(chunks)}...")
-                    lang_code = language or "vi"
-                    # Neu tokenizer ban coqui-tts chua co 'vi' thi tu dong dung 'en' fallback khong crash
-                    out = vixtts.inference(
-                        text=chunk,
-                        language=lang_code,
-                        gpt_cond_latent=gpt_cond_latent,
-                        speaker_embedding=speaker_embedding,
-                        speed=clamped_speed,
-                        temperature=0.3,
-                        repetition_penalty=5.0,
-                        top_k=30,
-                        top_p=0.85,
-                    )
-                    seg = np.asarray(out["wav"], dtype=np.float32)
-                    wav_segments.append(seg)
-                    if idx < len(chunks) - 1:
-                        wav_segments.append(pause_samples)
-
-                full_wav = np.concatenate(wav_segments) if wav_segments else np.zeros(2400, dtype=np.float32)
-                sf.write(str(out_wav), full_wav, 24000)
-
-        except HTTPException:
-            raise
-        except Exception as exc:
-            traceback.print_exc()
-            raise HTTPException(
-                status_code=500,
-                detail=f"Loi khi tong hop giong doc tren may Local: {exc}",
-            )
-
-        if not out_wav.exists():
-            raise HTTPException(status_code=500, detail="Mo hinh khong tao ra tep am thanh.")
-
-        wav_bytes = out_wav.read_bytes()
-        print(f"[TTS] Hoan thanh! Kich thuoc file WAV: {len(wav_bytes)} bytes.")
-        return Response(content=wav_bytes, media_type="audio/wav", headers=CORS_HEADERS)
+    wav_bytes = await asyncio.to_thread(
+        _run_synthesis_sync,
+        clean_text,
+        model,
+        language,
+        clamped_speed,
+        ref_text or "",
+        trained_voice_id or "",
+        samples_payload,
+    )
+    return Response(content=wav_bytes, media_type="audio/wav", headers=CORS_HEADERS)
 
 
 if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("VOICE_STUDIO_PORT", "8765"))
-    print(f"Voice Studio Local AI Server v1.3 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
+    print(f"Voice Studio Local AI Server v1.5 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
     uvicorn.run(app, host="127.0.0.1", port=port)
 `;
 

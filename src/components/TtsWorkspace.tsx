@@ -1,6 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle,
   Cpu,
   Download,
   Loader2,
@@ -8,6 +7,8 @@ import {
   RotateCcw,
   Sliders,
   Sparkles,
+  Square,
+  Stethoscope,
   Undo2,
   Volume2,
   Wand2,
@@ -29,8 +30,21 @@ import {
   formatTimestamp,
   normalizeLocalServerUrl,
 } from "../lib/storage";
-import { getLocalAudioSample } from "../lib/localAudioDb";
+import { getLocalAudioSamples } from "../lib/localAudioDb";
+import {
+  DiagnosticQuickAction,
+  DiagnosticReport,
+  LocalJobStatus,
+  SystemCheckItem,
+  classifyBackendApiError,
+  classifyLocalTtsError,
+  pollLocalServerStatus,
+  probeLocalServerHealth,
+  runSystemSelfCheck,
+} from "../lib/diagnostics";
+import { LOCAL_VOICE_SERVER_PY, downloadTextFile } from "../lib/localServerTemplate";
 import { AudioPlayer } from "./AudioPlayer";
+import { DiagnosticErrorCard, SystemSelfCheckPanel } from "./DiagnosticPanel";
 
 interface TtsWorkspaceProps {
   profiles: VoiceProfile[];
@@ -48,6 +62,9 @@ interface TtsWorkspaceProps {
 
 const SAMPLE_VIETNAMESE_SCRIPT =
   "Chào mừng bạn quay trở lại với bản tin công nghệ buổi sáng nay. Trong 5 phút tới, chúng ta sẽ cùng điểm qua 3 xu hướng AI nổi bật nhất giúp tiết kiệm 50% thời gian làm việc mỗi ngày, đặc biệt là ứng dụng giọng nói tự nhiên cho video và podcast cá nhân.";
+
+const LOCAL_TIMEOUT_MS = 150_000;
+const LOCAL_SLOW_WARNING_SEC = 35;
 
 export function TtsWorkspace({
   profiles,
@@ -68,13 +85,22 @@ export function TtsWorkspace({
 
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [liveLocalStatus, setLiveLocalStatus] = useState<LocalJobStatus | null>(null);
   const [autoPlayKey, setAutoPlayKey] = useState("");
-  const [statusNotice, setStatusNotice] = useState<{
-    type: "error" | "success";
-    message: string;
-    actionTab?: TabId;
-    actionLabel?: string;
-  } | null>(null);
+
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
+  const [diagnosticReport, setDiagnosticReport] = useState<DiagnosticReport | null>(null);
+  const [lastFailedOp, setLastFailedOp] = useState<"optimize" | "generate" | null>(null);
+
+  const [showSelfCheck, setShowSelfCheck] = useState(false);
+  const [isCheckingSystem, setIsCheckingSystem] = useState(false);
+  const [selfCheckItems, setSelfCheckItems] = useState<SystemCheckItem[]>([]);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const abortReasonRef = useRef<"user" | "timeout" | null>(null);
+  const liveLocalStatusRef = useRef<LocalJobStatus | null>(null);
+  const elapsedSecRef = useRef(0);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || profiles[0] || null,
@@ -96,18 +122,96 @@ export function TtsWorkspace({
     [text, settings.speed]
   );
 
+  // Clean up pending request on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  // Track elapsed time while generating
+  useEffect(() => {
+    if (!isGenerating) {
+      setElapsedSec(0);
+      elapsedSecRef.current = 0;
+      setLiveLocalStatus(null);
+      liveLocalStatusRef.current = null;
+      return;
+    }
+
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      const sec = Math.floor((Date.now() - started) / 1000);
+      elapsedSecRef.current = sec;
+      setElapsedSec(sec);
+    }, 500);
+
+    return () => window.clearInterval(timer);
+  }, [isGenerating]);
+
+  // Poll Local AI server GET /status every 1.5s while generating offline audio
+  useEffect(() => {
+    if (!isGenerating || !isLocalProfile) return;
+    let active = true;
+
+    const poll = async () => {
+      const status = await pollLocalServerStatus(localConfig.url);
+      if (active && status) {
+        liveLocalStatusRef.current = status;
+        setLiveLocalStatus(status);
+      }
+    };
+
+    const initialTimer = window.setTimeout(poll, 700);
+    const interval = window.setInterval(poll, 1500);
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [isGenerating, isLocalProfile, localConfig.url]);
+
+  const handleRunSelfCheck = async () => {
+    setShowSelfCheck(true);
+    setIsCheckingSystem(true);
+    try {
+      const results = await runSystemSelfCheck({
+        localUrl: localConfig.url,
+        selectedProfile,
+        apiKey,
+        text,
+      });
+      setSelfCheckItems(results);
+    } finally {
+      setIsCheckingSystem(false);
+    }
+  };
+
+  const handleCancelGeneration = () => {
+    if (abortControllerRef.current) {
+      abortReasonRef.current = "user";
+      abortControllerRef.current.abort();
+    }
+  };
+
   const handleOptimizeWithGemini = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
-      setStatusNotice({
-        type: "error",
-        message: "Vui lòng nhập nội dung văn bản trước khi tối ưu bằng Gemini.",
+      setDiagnosticReport({
+        severity: "warning",
+        code: "EMPTY_SCRIPT",
+        title: "Chưa có nội dung để tối ưu",
+        cause: "Ô kịch bản hiện đang trống.",
+        suggestions: ["Nhập kịch bản tiếng Việt của bạn hoặc bấm 'Điền đoạn mẫu' ở góc trên phải rồi thử lại."],
+        quickActions: [],
       });
       return;
     }
 
     setIsOptimizing(true);
-    setStatusNotice(null);
+    setSuccessNotice(null);
+    setDiagnosticReport(null);
+    setLastFailedOp(null);
 
     try {
       const response = await fetch("/api/optimize-speech", {
@@ -119,28 +223,50 @@ export function TtsWorkspace({
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        setStatusNotice({
-          type: "error",
-          message: data?.error || "Không thể tối ưu văn bản bằng Gemini lúc này.",
-        });
+      const rawBody = await response.text();
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+
+      if (!response.ok || !parsed) {
+        setLastFailedOp("optimize");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "gemini_optimize",
+            response,
+            rawBody,
+            parsedJson: parsed,
+          })
+        );
         return;
       }
 
-      if (typeof data?.optimizedText === "string" && data.optimizedText.trim()) {
+      if (typeof parsed.optimizedText === "string" && parsed.optimizedText.trim()) {
         setPreviousRawText(text);
-        setText(data.optimizedText.trim());
-        setStatusNotice({
-          type: "success",
-          message: "Đã tối ưu câu chữ và nhịp ngắt nghỉ tự nhiên bằng Gemini.",
-        });
+        setText(parsed.optimizedText.trim());
+        setSuccessNotice("Đã tối ưu câu chữ và nhịp ngắt nghỉ tự nhiên bằng Gemini.");
+      } else {
+        setLastFailedOp("optimize");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "gemini_optimize",
+            response,
+            rawBody,
+            parsedJson: parsed,
+          })
+        );
       }
-    } catch {
-      setStatusNotice({
-        type: "error",
-        message: "Lỗi kết nối máy chủ khi gọi Gemini. Vui lòng thử lại.",
-      });
+    } catch (err: unknown) {
+      setLastFailedOp("optimize");
+      setDiagnosticReport(
+        classifyBackendApiError({
+          feature: "gemini_optimize",
+          thrownError: err,
+        })
+      );
     } finally {
       setIsOptimizing(false);
     }
@@ -150,37 +276,59 @@ export function TtsWorkspace({
     if (previousRawText !== null) {
       setText(previousRawText);
       setPreviousRawText(null);
-      setStatusNotice(null);
+      setSuccessNotice(null);
     }
   };
 
   const handleGenerateLocalAudio = async (trimmed: string, profile: VoiceProfile) => {
     const baseUrl = normalizeLocalServerUrl(localConfig.url);
     if (!baseUrl) {
-      setStatusNotice({
-        type: "error",
-        message: "Địa chỉ máy chủ AI Local chưa hợp lệ. Hãy kiểm tra lại trong tab Cài Đặt API.",
-        actionTab: "settings",
-        actionLabel: "Mở cài đặt Local AI",
+      setLastFailedOp("generate");
+      setDiagnosticReport({
+        severity: "error",
+        code: "INVALID_LOCAL_URL",
+        title: "Địa chỉ máy chủ Local chưa hợp lệ",
+        cause: "URL máy chủ AI Local phải bắt đầu bằng http:// hoặc https:// (ví dụ: http://127.0.0.1:8765).",
+        suggestions: ["Vào tab Cài Đặt API → Local AI để khôi phục địa chỉ mặc định http://127.0.0.1:8765."],
+        quickActions: [
+          { kind: "navigate_settings", label: "Mở cài đặt Local AI", primary: true, targetTab: "settings" },
+        ],
       });
       return;
     }
 
     const sampleKey = profile.localSampleKey || profile.voiceId;
-    const storedSample = await getLocalAudioSample(sampleKey);
-    if (!storedSample) {
-      setStatusNotice({
-        type: "error",
-        message:
-          "Không tìm thấy tệp mẫu giọng của hồ sơ này trong trình duyệt. Hãy tạo lại hồ sơ giọng Offline ở tab Quản Lý Hồ Sơ Giọng.",
-        actionTab: "profiles",
-        actionLabel: "Tạo lại mẫu giọng",
+    const storedSamples = await getLocalAudioSamples(sampleKey);
+    if (storedSamples.length === 0) {
+      setLastFailedOp("generate");
+      setDiagnosticReport({
+        severity: "error",
+        code: "LOCAL_SAMPLE_MISSING",
+        title: "Không tìm thấy tệp mẫu giọng của hồ sơ này",
+        cause: `Hồ sơ "${profile.name}" chưa có tệp âm thanh mẫu hợp lệ trong bộ nhớ trình duyệt (IndexedDB).`,
+        suggestions: [
+          "Vào tab Quản Lý Hồ Sơ Giọng và thu âm hoặc tải lên lại 3–5 mẫu giọng rõ tiếng (15–25 giây/mẫu).",
+          "Không dùng chế độ ẩn danh (Incognito) nếu muốn lưu lâu dài tệp mẫu giọng Offline.",
+        ],
+        quickActions: [
+          { kind: "navigate_profiles", label: "Tạo lại mẫu giọng", primary: true, targetTab: "profiles" },
+        ],
       });
       return;
     }
 
     setIsGenerating(true);
-    setStatusNotice(null);
+    setSuccessNotice(null);
+    setDiagnosticReport(null);
+    setLastFailedOp(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    abortReasonRef.current = null;
+    const timeoutId = window.setTimeout(() => {
+      abortReasonRef.current = "timeout";
+      controller.abort();
+    }, LOCAL_TIMEOUT_MS);
 
     try {
       const formData = new FormData();
@@ -188,38 +336,70 @@ export function TtsWorkspace({
       formData.append("model", localConfig.model);
       formData.append("language", "vi");
       formData.append("speed", String(settings.speed));
+      formData.append("trained_voice_id", sampleKey);
       if (profile.refText) {
         formData.append("ref_text", profile.refText);
       }
-      formData.append(
-        "speaker_wav",
-        storedSample.blob,
-        storedSample.fileName || "speaker.webm"
-      );
+      for (const sampleEntry of storedSamples) {
+        formData.append(
+          "speaker_wav",
+          sampleEntry.blob,
+          sampleEntry.fileName || "speaker.webm"
+        );
+      }
 
       const response = await fetch(`${baseUrl}/tts`, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
 
+      window.clearTimeout(timeoutId);
+
       if (!response.ok) {
-        let detail = "Máy chủ AI Local trả về lỗi khi tổng hợp giọng đọc.";
+        let detail = "";
         try {
           const errJson = await response.json();
           if (typeof errJson?.detail === "string") detail = errJson.detail;
         } catch {
-          // Keep fallback message
+          try {
+            detail = (await response.text()).slice(0, 300);
+          } catch {
+            // Ignore
+          }
         }
-        setStatusNotice({
-          type: "error",
-          message: detail,
-          actionTab: "settings",
-          actionLabel: "Kiểm tra máy chủ Local",
-        });
+        const health = await probeLocalServerHealth(baseUrl, 3000);
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyLocalTtsError({
+            reason: "http_error",
+            detail,
+            httpStatus: response.status,
+            elapsedSec: elapsedSecRef.current,
+            text: trimmed,
+            health,
+            lastJobStatus: liveLocalStatusRef.current,
+          })
+        );
         return;
       }
 
       const audioBlob = await response.blob();
+      if (!audioBlob || audioBlob.size < 100) {
+        const health = await probeLocalServerHealth(baseUrl, 3000);
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyLocalTtsError({
+            reason: "empty_audio",
+            elapsedSec: elapsedSecRef.current,
+            text: trimmed,
+            health,
+            lastJobStatus: liveLocalStatusRef.current,
+          })
+        );
+        return;
+      }
+
       const audioUrl = URL.createObjectURL(audioBlob);
       const id = `rec-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -238,28 +418,44 @@ export function TtsWorkspace({
 
       onAddRecording(newRecording);
       setAutoPlayKey(id);
-      setStatusNotice({
-        type: "success",
-        message: `Đã tạo âm thanh offline bằng ${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} trên máy tính của bạn.`,
-      });
-    } catch {
-      setStatusNotice({
-        type: "error",
-        message:
-          localConnection.status === "connected"
-            ? `Máy chủ Local đã kết nối nhưng gặp lỗi trong lúc tạo giọng (hoặc đang chạy bản local_voice_server.py cũ). Hãy xem chi tiết lỗi trong cửa sổ đen hoặc tải lại tệp local_voice_server.py bản mới (v1.1) ở tab Cài Đặt API.`
-            : `Không thể kết nối máy chủ AI Local tại ${baseUrl}. Hãy đảm bảo bạn đang chạy "python local_voice_server.py" trên máy tính.`,
-        actionTab: "settings",
-        actionLabel: "Mở cài đặt Local AI",
-      });
+      setSuccessNotice(
+        `Đã tạo âm thanh offline bằng ${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} trong ${Math.max(1, elapsedSecRef.current)} giây.`
+      );
+    } catch (err: unknown) {
+      window.clearTimeout(timeoutId);
+      const isAbort = (err as Error)?.name === "AbortError";
+      const health = await probeLocalServerHealth(baseUrl, 3000);
+      setLastFailedOp("generate");
+      setDiagnosticReport(
+        classifyLocalTtsError({
+          reason: isAbort
+            ? abortReasonRef.current === "timeout"
+              ? "timeout"
+              : "aborted"
+            : "network_error",
+          detail: err instanceof Error ? err.message : "",
+          elapsedSec: elapsedSecRef.current,
+          text: trimmed,
+          health,
+          lastJobStatus: liveLocalStatusRef.current,
+        })
+      );
     } finally {
+      window.clearTimeout(timeoutId);
+      abortControllerRef.current = null;
+      abortReasonRef.current = null;
       setIsGenerating(false);
     }
   };
 
   const handleGenerateGeminiAudio = async (trimmed: string, profile: VoiceProfile) => {
     setIsGenerating(true);
-    setStatusNotice(null);
+    setSuccessNotice(null);
+    setDiagnosticReport(null);
+    setLastFailedOp(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       const response = await fetch("/api/gemini/tts", {
@@ -271,17 +467,26 @@ export function TtsWorkspace({
           styleNote: profile.styleNote || "",
           speed: settings.speed,
         }),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
-        let errorMessage = "Không thể tạo âm thanh bằng Gemini TTS lúc này.";
+        const rawBody = await response.text();
+        let parsed: Record<string, unknown> | null = null;
         try {
-          const errData = await response.json();
-          errorMessage = errData?.error || errorMessage;
+          parsed = JSON.parse(rawBody) as Record<string, unknown>;
         } catch {
-          // Keep fallback message
+          parsed = null;
         }
-        setStatusNotice({ type: "error", message: errorMessage });
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "gemini_tts",
+            response,
+            rawBody,
+            parsedJson: parsed,
+          })
+        );
         return;
       }
 
@@ -304,16 +509,21 @@ export function TtsWorkspace({
 
       onAddRecording(newRecording);
       setAutoPlayKey(id);
-      setStatusNotice({
-        type: "success",
-        message: "Đã tạo âm thanh thành công bằng Gemini TTS tích hợp sẵn. Bạn có thể nghe thử hoặc tải xuống (.wav).",
-      });
-    } catch {
-      setStatusNotice({
-        type: "error",
-        message: "Mất kết nối máy chủ khi tạo âm thanh bằng Gemini TTS. Vui lòng thử lại.",
-      });
+      setSuccessNotice(
+        "Đã tạo âm thanh thành công bằng Gemini TTS tích hợp sẵn. Bạn có thể nghe thử hoặc tải xuống (.wav)."
+      );
+    } catch (err: unknown) {
+      if ((err as Error)?.name !== "AbortError") {
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "gemini_tts",
+            thrownError: err,
+          })
+        );
+      }
     } finally {
+      abortControllerRef.current = null;
       setIsGenerating(false);
     }
   };
@@ -321,19 +531,27 @@ export function TtsWorkspace({
   const handleGenerateAudio = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
-      setStatusNotice({
-        type: "error",
-        message: "Vui lòng nhập văn bản cần chuyển đổi thành giọng nói.",
+      setDiagnosticReport({
+        severity: "warning",
+        code: "EMPTY_SCRIPT",
+        title: "Chưa nhập văn bản cần đọc",
+        cause: "Ô kịch bản đang trống.",
+        suggestions: ["Nhập văn bản tiếng Việt hoặc bấm 'Điền đoạn mẫu' rồi nhấn Tạo Âm Thanh."],
+        quickActions: [],
       });
       return;
     }
 
     if (!selectedProfile) {
-      setStatusNotice({
-        type: "error",
-        message: "Chưa có hồ sơ giọng đọc nào. Vui lòng thêm ít nhất một hồ sơ giọng trước.",
-        actionTab: "profiles",
-        actionLabel: "Tạo Hồ Sơ Giọng",
+      setDiagnosticReport({
+        severity: "error",
+        code: "NO_PROFILE",
+        title: "Chưa có hồ sơ giọng đọc nào",
+        cause: "Bạn chưa chọn hoặc chưa tạo hồ sơ giọng nói.",
+        suggestions: ["Mở tab Quản Lý Hồ Sơ Giọng để chọn hoặc thu âm giọng mới."],
+        quickActions: [
+          { kind: "navigate_profiles", label: "Mở Quản Lý Hồ Sơ Giọng", primary: true, targetTab: "profiles" },
+        ],
       });
       return;
     }
@@ -349,18 +567,31 @@ export function TtsWorkspace({
     }
 
     if (!apiKey.trim()) {
-      setStatusNotice({
-        type: "error",
-        message:
-          "Bạn chưa thiết lập ElevenLabs API Key. Hãy nhập khóa API hoặc chọn một hồ sơ giọng Local AI (Offline).",
-        actionTab: "settings",
-        actionLabel: "Mở Cài Đặt API",
+      setLastFailedOp("generate");
+      setDiagnosticReport({
+        severity: "error",
+        code: "MISSING_API_KEY",
+        title: "Chưa cấu hình ElevenLabs API Key",
+        cause: `Hồ sơ "${selectedProfile.name}" sử dụng ElevenLabs Cloud nhưng bạn chưa lưu API Key.`,
+        suggestions: [
+          "Nhập ElevenLabs API Key trong tab Cài Đặt API → ElevenLabs API.",
+          "Hoặc chuyển sang hồ sơ giọng [Offline] Local AI / [Gemini] tích hợp sẵn để không cần ElevenLabs Key.",
+        ],
+        quickActions: [
+          { kind: "navigate_settings", label: "Mở Cài Đặt API", primary: true, targetTab: "settings" },
+          { kind: "switch_gemini_voice", label: "Chuyển sang giọng Gemini" },
+        ],
       });
       return;
     }
 
     setIsGenerating(true);
-    setStatusNotice(null);
+    setSuccessNotice(null);
+    setDiagnosticReport(null);
+    setLastFailedOp(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       const response = await fetch("/api/elevenlabs/tts", {
@@ -374,41 +605,26 @@ export function TtsWorkspace({
           similarityBoost: settings.similarityBoost,
           speed: settings.speed,
         }),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
-        let errorMessage = "Không thể tạo âm thanh từ ElevenLabs.";
-        let errorCode = "";
+        const rawBody = await response.text();
+        let parsed: Record<string, unknown> | null = null;
         try {
-          const errData = await response.json();
-          errorMessage = errData?.error || errorMessage;
-          errorCode = errData?.code || "";
+          parsed = JSON.parse(rawBody) as Record<string, unknown>;
         } catch {
-          // Fallback to default message
+          parsed = null;
         }
-
-        const actionTab: TabId | undefined =
-          errorCode === "INVALID_API_KEY" ||
-          errorCode === "MISSING_API_KEY" ||
-          errorCode === "QUOTA_EXCEEDED"
-            ? "settings"
-            : errorCode === "INVALID_VOICE_ID"
-              ? "profiles"
-              : undefined;
-
-        const actionLabel =
-          actionTab === "settings"
-            ? "Kiểm tra API Key"
-            : actionTab === "profiles"
-              ? "Kiểm tra Voice ID"
-              : undefined;
-
-        setStatusNotice({
-          type: "error",
-          message: errorMessage,
-          actionTab,
-          actionLabel,
-        });
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "elevenlabs_tts",
+            response,
+            rawBody,
+            parsedJson: parsed,
+          })
+        );
         return;
       }
 
@@ -431,17 +647,81 @@ export function TtsWorkspace({
 
       onAddRecording(newRecording);
       setAutoPlayKey(id);
-      setStatusNotice({
-        type: "success",
-        message: "Đã tạo file âm thanh thành công. Bạn có thể nghe thử hoặc tải xuống định dạng MP3.",
-      });
-    } catch {
-      setStatusNotice({
-        type: "error",
-        message: "Mất kết nối trong quá trình tạo âm thanh. Vui lòng thử lại.",
-      });
+      setSuccessNotice(
+        "Đã tạo file âm thanh thành công. Bạn có thể nghe thử hoặc tải xuống định dạng MP3."
+      );
+    } catch (err: unknown) {
+      if ((err as Error)?.name !== "AbortError") {
+        setLastFailedOp("generate");
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "elevenlabs_tts",
+            thrownError: err,
+          })
+        );
+      }
     } finally {
+      abortControllerRef.current = null;
       setIsGenerating(false);
+    }
+  };
+
+  const handleQuickAction = (action: DiagnosticQuickAction) => {
+    switch (action.kind) {
+      case "navigate_settings":
+        onNavigateTab("settings");
+        break;
+      case "navigate_profiles":
+        onNavigateTab("profiles");
+        break;
+      case "download_local_server":
+        downloadTextFile("local_voice_server_v1_5.py", LOCAL_VOICE_SERVER_PY);
+        setSuccessNotice(
+          "Đã tải xuống local_voice_server_v1_5.py. Hãy chép vào thư mục máy chủ, tắt cmd cũ và chạy: python local_voice_server_v1_5.py."
+        );
+        break;
+      case "switch_gemini_voice": {
+        const geminiVoice = profiles.find((p) => p.engine === "gemini");
+        if (geminiVoice) {
+          onSelectProfile(geminiVoice.id);
+          setDiagnosticReport(null);
+          setSuccessNotice(`Đã chuyển sang giọng "${geminiVoice.name}" (Gemini TTS). Nhấn Tạo Âm Thanh để thử ngay.`);
+        } else {
+          onNavigateTab("profiles");
+        }
+        break;
+      }
+      case "add_punctuation": {
+        const trimmed = text.trim();
+        if (trimmed && !/[.!?…]$/.test(trimmed)) {
+          const isQuestion = /(không|chưa|sao|thế nào|gì|đâu|ai|bao nhiêu|mấy|à|nhỉ|chăng)$/i.test(trimmed);
+          setText(`${trimmed}${isQuestion ? "?" : "."}`);
+          setDiagnosticReport(null);
+          setSuccessNotice("Đã tự động thêm dấu kết thúc câu để viXTTS ngắt giọng chính xác.");
+        }
+        break;
+      }
+      case "shorten_script": {
+        const trimmed = text.trim();
+        const firstSentence = trimmed.split(/(?<=[.!?…])\s+/)[0] || trimmed.slice(0, 120);
+        const cleaned = firstSentence.slice(0, 130).trim();
+        const withPunct = /[.!?…]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+        setPreviousRawText(text);
+        setText(withPunct);
+        setDiagnosticReport(null);
+        setSuccessNotice("Đã cắt tạm 1 câu ngắn để kiểm tra tốc độ trên CPU (bạn có thể bấm 'Hoàn tác bản gốc' bất cứ lúc nào).");
+        break;
+      }
+      case "run_self_check":
+        void handleRunSelfCheck();
+        break;
+      case "retry":
+        if (lastFailedOp === "optimize") {
+          void handleOptimizeWithGemini();
+        } else {
+          void handleGenerateAudio();
+        }
+        break;
     }
   };
 
@@ -458,9 +738,17 @@ export function TtsWorkspace({
     document.body.removeChild(link);
   };
 
+  const tokenProgressPercent =
+    liveLocalStatus &&
+    liveLocalStatus.maxTokens &&
+    liveLocalStatus.maxTokens > 0 &&
+    typeof liveLocalStatus.tokensGenerated === "number"
+      ? Math.min(100, Math.round((liveLocalStatus.tokensGenerated / liveLocalStatus.maxTokens) * 100))
+      : null;
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-8 items-start">
-      {/* Left column: Script Editor + Audio Result & Session History */}
+      {/* Left column: Script Editor + Diagnostics + Audio Result & Session History */}
       <div className="flex flex-col gap-6 min-w-0">
         <section className="flex flex-col gap-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -474,13 +762,24 @@ export function TtsWorkspace({
             </div>
 
             <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => void handleRunSelfCheck()}
+                disabled={isCheckingSystem}
+                className="inline-flex items-center gap-1.5 text-[#C8CDD6] hover:text-amber-400 transition-colors font-medium whitespace-nowrap cursor-pointer"
+              >
+                <Stethoscope className="w-3.5 h-3.5 text-amber-400" />
+                <span>{isCheckingSystem ? "Đang kiểm tra..." : "Kiểm tra lỗi"}</span>
+              </button>
+
               {!text.trim() && (
                 <button
                   type="button"
                   onClick={() => {
                     setText(SAMPLE_VIETNAMESE_SCRIPT);
                     setPreviousRawText(null);
-                    setStatusNotice(null);
+                    setSuccessNotice(null);
+                    setDiagnosticReport(null);
                   }}
                   className="text-amber-400 hover:text-amber-300 transition-colors font-medium whitespace-nowrap cursor-pointer"
                 >
@@ -503,7 +802,8 @@ export function TtsWorkspace({
                   onClick={() => {
                     setText("");
                     setPreviousRawText(null);
-                    setStatusNotice(null);
+                    setSuccessNotice(null);
+                    setDiagnosticReport(null);
                   }}
                   className="text-[#949CA9] hover:text-[#F1F3F5] transition-colors whitespace-nowrap cursor-pointer"
                 >
@@ -548,33 +848,88 @@ export function TtsWorkspace({
             </div>
           </div>
 
-          {/* Inline Error / Success Notice */}
-          {statusNotice && (
-            <div
-              role="status"
-              className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl border text-sm ${
-                statusNotice.type === "error"
-                  ? "bg-red-950/35 border-red-500/30 text-red-200"
-                  : "bg-emerald-950/30 border-emerald-500/25 text-emerald-200"
-              }`}
-            >
-              <div className="flex items-start gap-2.5">
-                {statusNotice.type === "error" ? (
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                ) : (
-                  <Sparkles className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                )}
-                <span className="leading-snug">{statusNotice.message}</span>
-              </div>
-              {statusNotice.actionTab && statusNotice.actionLabel && (
+          {/* Live Progress & Stall Warning while Generating */}
+          {isGenerating && (
+            <div className="rounded-xl bg-[#12151C] border border-amber-500/30 p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#F1F3F5] truncate">
+                      {isLocalProfile
+                        ? liveLocalStatus?.message || "Đang gửi yêu cầu tới máy chủ Local AI..."
+                        : isGeminiProfile
+                          ? "Đang tổng hợp giọng nói bằng Gemini TTS..."
+                          : "Đang tổng hợp giọng nói từ ElevenLabs..."}
+                    </p>
+                    <p className="text-[11px] font-mono tabular-nums text-[#949CA9] mt-0.5">
+                      Thời gian đã chạy: {formatDuration(elapsedSec)}
+                      {isLocalProfile && localConnection.device ? ` · Thiết bị: ${localConnection.device}` : ""}
+                      {liveLocalStatus?.chunkTotal && liveLocalStatus.chunkTotal > 1
+                        ? ` · Đoạn ${liveLocalStatus.chunkIndex}/${liveLocalStatus.chunkTotal}`
+                        : ""}
+                    </p>
+                  </div>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => onNavigateTab(statusNotice.actionTab!)}
-                  className="text-xs font-semibold text-amber-400 hover:text-amber-300 underline underline-offset-4 whitespace-nowrap shrink-0 self-start sm:self-center cursor-pointer"
+                  onClick={handleCancelGeneration}
+                  className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-red-950/60 border border-white/[0.1] hover:border-red-500/40 text-xs font-semibold text-[#F1F3F5] hover:text-red-200 inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
                 >
-                  {statusNotice.actionLabel}
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Hủy</span>
                 </button>
+              </div>
+
+              {tokenProgressPercent !== null && (
+                <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                  <div
+                    className="h-full bg-amber-500 transition-all duration-300"
+                    style={{ width: `${Math.max(4, tokenProgressPercent)}%` }}
+                  />
+                </div>
               )}
+
+              {isLocalProfile && elapsedSec >= LOCAL_SLOW_WARNING_SEC && (
+                <div className="rounded-lg bg-amber-950/30 border border-amber-500/25 px-3 py-2 text-xs text-amber-200/95 leading-relaxed">
+                  <span className="font-semibold">Phát hiện xử lý lâu ({elapsedSec}s): </span>
+                  {liveLocalStatus
+                    ? `Máy Local vẫn đang chạy trên ${localConnection.device || "CPU"} (${liveLocalStatus.message}). Nếu thấy quá chậm, bạn có thể bấm Hủy và thử đoạn ngắn hơn.`
+                    : "Máy chủ Local chưa phản hồi tiến độ (/status) — rất có thể bạn đang chạy bản cũ hơn v1.5 hoặc mô hình bị kẹt trên CPU. Hãy bấm Hủy rồi tải local_voice_server_v1_5.py."}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* On-demand System Self-Check Panel */}
+          {showSelfCheck && (
+            <SystemSelfCheckPanel
+              items={selfCheckItems}
+              isRunning={isCheckingSystem}
+              onRerun={() => void handleRunSelfCheck()}
+              onQuickAction={handleQuickAction}
+              onClose={() => setShowSelfCheck(false)}
+            />
+          )}
+
+          {/* Structured Error Diagnosis & Repair Proposal Card */}
+          {diagnosticReport && (
+            <DiagnosticErrorCard
+              report={diagnosticReport}
+              onQuickAction={handleQuickAction}
+              onDismiss={() => setDiagnosticReport(null)}
+            />
+          )}
+
+          {/* Success Notice */}
+          {successNotice && !diagnosticReport && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 px-4 py-3 rounded-xl border bg-emerald-950/30 border-emerald-500/25 text-emerald-200 text-sm"
+            >
+              <Sparkles className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span className="leading-snug">{successNotice}</span>
             </div>
           )}
         </section>
@@ -595,7 +950,7 @@ export function TtsWorkspace({
               <Volume2 className="w-6 h-6 text-[#5B6373] mx-auto mb-3" />
               <p className="text-sm font-medium text-[#C8CDD6]">Chưa có bản thu nào trong phiên này</p>
               <p className="text-xs text-[#788191] mt-1 max-w-md mx-auto">
-                Chọn hồ sơ giọng đọc (Local AI Offline hoặc ElevenLabs), điều chỉnh thông số bên phải rồi nhấn “Tạo Âm Thanh”.
+                Chọn hồ sơ giọng đọc (Local AI Offline, Gemini hoặc ElevenLabs), điều chỉnh thông số bên phải rồi nhấn “Tạo Âm Thanh”.
               </p>
             </div>
           )}
@@ -884,7 +1239,9 @@ export function TtsWorkspace({
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>
-                  {isLocalProfile ? "Đang tổng hợp trên máy Local..." : "Đang tạo âm thanh..."}
+                  {isLocalProfile
+                    ? `Đang tạo trên máy Local (${formatDuration(elapsedSec)})...`
+                    : `Đang tạo âm thanh (${formatDuration(elapsedSec)})...`}
                 </span>
               </>
             ) : (

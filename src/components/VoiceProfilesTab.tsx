@@ -20,6 +20,7 @@ interface VoiceProfilesTabProps {
   profiles: VoiceProfile[];
   selectedProfileId: string;
   apiKey: string;
+  localServerUrl: string;
   isLocalServerConnected: boolean;
   onAddProfile: (profile: Omit<VoiceProfile, "id" | "createdAt">, selectImmediately?: boolean) => string;
   onUpdateProfile: (id: string, updates: Omit<VoiceProfile, "id" | "createdAt">) => void;
@@ -33,6 +34,7 @@ export function VoiceProfilesTab({
   profiles,
   selectedProfileId,
   apiKey,
+  localServerUrl,
   isLocalServerConnected,
   onAddProfile,
   onUpdateProfile,
@@ -246,6 +248,7 @@ export function VoiceProfilesTab({
         {panelMode === "clone" ? (
           <VoiceClonePanel
             apiKey={apiKey}
+            localServerUrl={localServerUrl}
             isLocalServerConnected={isLocalServerConnected}
             onVoiceCloned={(profile) => onAddProfile(profile, true)}
             onUseProfile={onUseProfile}

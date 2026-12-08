@@ -188,9 +188,46 @@ function sanitizeAudioFilename(originalName: string, mimeType: string, index: nu
   return `voice-sample-${index + 1}${safeExt}`;
 }
 
+async function callWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      lastError = err;
+      const status = (err as { status?: number })?.status;
+      const msg = String((err as { message?: string })?.message || "");
+      const isTransient =
+        status === 503 ||
+        status === 500 ||
+        status === 502 ||
+        status === 504 ||
+        msg.includes("UNAVAILABLE") ||
+        msg.includes("high demand") ||
+        msg.includes("overloaded");
+      if (!isTransient || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 700 * attempt));
+    }
+  }
+  throw lastError;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
+
+  // 0. Server health & Gemini readiness probe for diagnostics
+  app.get("/api/health", (_req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    const geminiConfigured = Boolean(apiKey && apiKey !== "MY_GEMINI_API_KEY");
+    return res.json({
+      ok: true,
+      server: "express",
+      geminiConfigured,
+    });
+  });
 
   // 1. Optimize Vietnamese spoken text via Gemini API (server-side)
   app.post("/api/optimize-speech", async (req, res) => {
@@ -226,20 +263,55 @@ async function startServer() {
         .filter(Boolean)
         .join("\n");
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: text,
-        config: {
-          systemInstruction,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-        },
-      });
+      let response;
+      try {
+        response = await callWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-4-hydrogen",
+              contents: text,
+              config: {
+                systemInstruction,
+                thinkingConfig: {
+                  thinkingLevel: ThinkingLevel.LOW,
+                },
+              },
+            }),
+          2
+        );
+      } catch (primaryErr: unknown) {
+        const pStatus = (primaryErr as { status?: number })?.status;
+        const pMsg = String((primaryErr as { message?: string })?.message || "");
+        const shouldFallback =
+          pStatus === 503 ||
+          pStatus === 500 ||
+          pStatus === 429 ||
+          pMsg.includes("UNAVAILABLE") ||
+          pMsg.includes("overloaded");
+        if (!shouldFallback) {
+          throw primaryErr;
+        }
+        // Fallback to gemini-3.1-flash-lite (free-tier fast model) when primary is temporarily overloaded
+        response = await callWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: text,
+              config: {
+                systemInstruction,
+                thinkingConfig: {
+                  thinkingLevel: ThinkingLevel.MINIMAL,
+                },
+              },
+            }),
+          2
+        );
+      }
 
       const optimizedText = (response.text || "").trim();
       if (!optimizedText) {
         return res.status(502).json({
+          code: "EMPTY_GEMINI_RESPONSE",
           error: "Gemini không trả về nội dung tối ưu. Vui lòng thử lại.",
         });
       }
@@ -252,23 +324,35 @@ async function startServer() {
 
       if (msg === "MISSING_GEMINI_KEY") {
         return res.status(503).json({
+          code: "MISSING_GEMINI_KEY",
           error: "Chưa cấu hình GEMINI_API_KEY trong môi trường máy chủ (Settings > Secrets).",
         });
       }
 
       if (msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || errorObj?.status === 403) {
         return res.status(403).json({
+          code: "API_KEY_INVALID",
           error: "Khóa Gemini API không hợp lệ hoặc bị từ chối quyền truy cập. Vui lòng kiểm tra trong mục Settings > Secrets.",
         });
       }
 
       if (msg.includes("RESOURCE_EXHAUSTED") || errorObj?.status === 429) {
         return res.status(429).json({
+          code: "RATE_LIMIT",
           error: "Đã vượt quá giới hạn lượt gọi Gemini API. Vui lòng đợi một lát rồi thử lại.",
         });
       }
 
+      if (errorObj?.status === 503 || msg.includes("UNAVAILABLE") || msg.includes("overloaded")) {
+        return res.status(503).json({
+          code: "UPSTREAM_UNAVAILABLE",
+          error: "Máy chủ Gemini đang tạm quá tải (503). Vui lòng bấm Thử lại sau vài giây.",
+          statusCode: 503,
+        });
+      }
+
       return res.status(errorObj?.status && errorObj.status >= 400 && errorObj.status < 600 ? errorObj.status : 500).json({
+        code: "GEMINI_ERROR",
         error: "Không thể tối ưu văn bản lúc này. Vui lòng kiểm tra kết nối và thử lại.",
         statusCode: errorObj?.status || 500,
       });
@@ -312,34 +396,39 @@ async function startServer() {
         .join(" ");
 
       const ttsAi = getGeminiClient();
-      const response = await ttsAi.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
+      const response = await callWithRetry(
+        () =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.8-flash-lite-tts",
+            contents: [
               {
-                text,
-                speechMetadata: {
-                  style: combinedStyle,
-                },
+                role: "user",
+                parts: [
+                  {
+                    text,
+                    speechMetadata: {
+                      style: combinedStyle,
+                    },
+                  },
+                ],
               },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
             },
-          },
-        },
-      });
+          }),
+        2
+      );
 
       const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
         return res.status(502).json({
+          code: "EMPTY_AUDIO",
           error: "Gemini TTS không trả về dữ liệu âm thanh. Vui lòng thử lại.",
         });
       }
@@ -356,23 +445,35 @@ async function startServer() {
 
       if (msg === "MISSING_GEMINI_KEY") {
         return res.status(503).json({
+          code: "MISSING_GEMINI_KEY",
           error: "Chưa cấu hình GEMINI_API_KEY trong môi trường máy chủ (Settings > Secrets).",
         });
       }
 
       if (msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || errorObj?.status === 403) {
         return res.status(403).json({
+          code: "API_KEY_INVALID",
           error: "Khóa Gemini API chưa có quyền truy cập hoặc không hợp lệ. Vui lòng kiểm tra trong Settings > Secrets.",
         });
       }
 
       if (msg.includes("RESOURCE_EXHAUSTED") || errorObj?.status === 429) {
         return res.status(429).json({
+          code: "RATE_LIMIT",
           error: "Đã vượt giới hạn lượt gọi Gemini TTS. Vui lòng đợi một lát rồi thử lại.",
         });
       }
 
+      if (errorObj?.status === 503 || msg.includes("UNAVAILABLE") || msg.includes("overloaded")) {
+        return res.status(503).json({
+          code: "UPSTREAM_UNAVAILABLE",
+          error: "Dịch vụ Gemini TTS đang tạm quá tải (503). Vui lòng thử lại sau vài giây.",
+          statusCode: 503,
+        });
+      }
+
       return res.status(errorObj?.status && errorObj.status >= 400 && errorObj.status < 600 ? errorObj.status : 500).json({
+        code: "GEMINI_TTS_ERROR",
         error: "Không thể tạo âm thanh bằng Gemini TTS lúc này. Vui lòng thử lại.",
         statusCode: errorObj?.status || 500,
       });
