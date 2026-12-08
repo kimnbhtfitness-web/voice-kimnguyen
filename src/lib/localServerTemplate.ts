@@ -15,13 +15,13 @@ coqui-tts>=0.25.0
 `;
 
 export const LOCAL_VOICE_SERVER_PY = `"""
-Voice Studio Ca Nhan — Local Offline AI Voice Cloning Server (v1.1 - Ho tro chuan tieng Viet viXTTS & F5-TTS)
+Voice Studio Ca Nhan — Local Offline AI Voice Cloning Server (v1.2 - Ho tro chuan tieng Viet viXTTS & F5-TTS)
 Ho tro chay hoan toan offline tren GPU/CPU ca nhan, tu dong tai checkpoint tieng Viet capleaf/viXTTS.
 
 Cach chay nhanh:
   1. Cai Python 3.10 hoac 3.11 + FFmpeg
   2. pip install -r requirements-local.txt
-  3. python local_voice_server.py
+  3. python local_voice_server_v1_2.py
   4. Quay lai Voice Studio Ca Nhan -> Tab Cai Dat API -> Local AI -> Thu ket noi ngay
 """
 
@@ -40,7 +40,23 @@ import torch
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
-app = FastAPI(title="Voice Studio Local AI Server", version="1.1.0")
+# Va loi libtorchcodec cua torchaudio tren Windows: doc truc tiep WAV bang soundfile
+try:
+    import torchaudio
+
+    def _soundfile_torchaudio_load(filepath, frame_offset=0, num_frames=-1, *args, **kwargs):
+        data, sr = sf.read(str(filepath), dtype="float32", always_2d=True)
+        if frame_offset and int(frame_offset) > 0:
+            data = data[int(frame_offset):]
+        if num_frames is not None and int(num_frames) > 0:
+            data = data[:int(num_frames)]
+        return torch.from_numpy(data.T.copy()), int(sr)
+
+    torchaudio.load = _soundfile_torchaudio_load
+except Exception:
+    pass
+
+app = FastAPI(title="Voice Studio Local AI Server", version="1.2.0")
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -283,7 +299,7 @@ def health():
     gpu_name = torch.cuda.get_device_name(0) if DEVICE == "cuda" else DEVICE.upper()
     return {
         "ok": True,
-        "version": "1.1.0",
+        "version": "1.2.0",
         "device": gpu_name,
         "models": models,
     }
@@ -395,7 +411,7 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("VOICE_STUDIO_PORT", "8765"))
-    print(f"Voice Studio Local AI Server v1.1 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
+    print(f"Voice Studio Local AI Server v1.2 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
     uvicorn.run(app, host="127.0.0.1", port=port)
 `;
 
