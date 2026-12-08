@@ -55,7 +55,7 @@ function formatResetDate(unix: number | null | undefined): string {
 }
 
 const SETUP_COMMANDS = `pip install -r requirements-local.txt
-python local_voice_server_v1_2.py`;
+python local_voice_server_v1_3.py`;
 
 export function ApiSettingsTab({
   apiKey,
@@ -322,11 +322,11 @@ export function ApiSettingsTab({
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => downloadTextFile("local_voice_server_v1_2.py", LOCAL_VOICE_SERVER_PY)}
+                  onClick={() => downloadTextFile("local_voice_server_v1_3.py", LOCAL_VOICE_SERVER_PY)}
                   className="h-10 px-4 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-xs font-semibold text-[#F1F3F5] inline-flex items-center gap-2 transition-colors cursor-pointer"
                 >
                   <Download className="w-4 h-4 text-amber-400" />
-                  <span>Tải local_voice_server_v1_2.py</span>
+                  <span>Tải local_voice_server_v1_3.py</span>
                 </button>
 
                 <button
@@ -383,7 +383,7 @@ export function ApiSettingsTab({
                   <span>Chưa kiểm tra kết nối</span>
                 </div>
                 <p>
-                  Khởi chạy <span className="font-mono text-[#D4D8E0]">local_voice_server_v1_2.py</span> trên máy tính cá nhân rồi bấm “Thử kết nối ngay”.
+                  Khởi chạy <span className="font-mono text-[#D4D8E0]">local_voice_server_v1_3.py</span> trên máy tính cá nhân rồi bấm “Thử kết nối ngay”.
                 </p>
               </div>
             )}

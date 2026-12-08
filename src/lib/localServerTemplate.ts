@@ -9,29 +9,31 @@ pydub>=0.25.1
 
 # Dong co nhan ban giong tieng Viet (viXTTS dua tren Coqui XTTS-v2):
 coqui-tts>=0.25.0
-transformers>=4.43.0,<4.50.0
+transformers>=4.43.0
 
 # Tuy chon neu muon dung them F5-TTS tieng Viet:
 # pip install f5-tts
 `;
 
 export const LOCAL_VOICE_SERVER_PY = `"""
-Voice Studio Ca Nhan — Local Offline AI Voice Cloning Server (v1.2 - Ho tro chuan tieng Viet viXTTS & F5-TTS)
+Voice Studio Ca Nhan — Local Offline AI Voice Cloning Server (v1.3 - Ho tro chuan tieng Viet viXTTS & F5-TTS)
 Ho tro chay hoan toan offline tren GPU/CPU ca nhan, tu dong tai checkpoint tieng Viet capleaf/viXTTS.
 
 Cach chay nhanh:
   1. Cai Python 3.10 hoac 3.11 + FFmpeg
   2. pip install -r requirements-local.txt
-  3. python local_voice_server_v1_2.py
+  3. python local_voice_server_v1_3.py
   4. Quay lai Voice Studio Ca Nhan -> Tab Cai Dat API -> Local AI -> Thu ket noi ngay
 """
 
+import inspect
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import traceback
+import types
 from pathlib import Path
 from typing import Optional
 
@@ -57,7 +59,7 @@ try:
 except Exception:
     pass
 
-app = FastAPI(title="Voice Studio Local AI Server", version="1.2.0")
+app = FastAPI(title="Voice Studio Local AI Server", version="1.3.0")
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -190,8 +192,194 @@ def convert_to_wav_24k(input_bytes: bytes, original_name: str, work_dir: Path) -
         )
 
 
+def _patch_gpt_inference_compat(model):
+    """Va loi tuong thich past_key_values / get_seq_length giua coqui-tts va moi ban transformers (4.43 - 5.x)."""
+    gpt_mod = getattr(model, "gpt", None)
+    gpt_inf = getattr(gpt_mod, "gpt_inference", None)
+    if gpt_inf is None:
+        return
+
+    try:
+        from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions as _CausalLMOutput
+    except Exception:
+        from transformers.modeling_outputs import CausalLMOutputWithPast as _CausalLMOutput
+
+    tf_sig = inspect.signature(gpt_inf.transformer.forward)
+    tf_param_names = set(tf_sig.parameters.keys())
+    tf_accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in tf_sig.parameters.values()
+    )
+    out_sig = inspect.signature(_CausalLMOutput.__init__)
+    out_param_names = set(out_sig.parameters.keys())
+
+    def _get_past_len(pkv) -> int:
+        if pkv is None:
+            return 0
+        if hasattr(pkv, "get_seq_length"):
+            try:
+                return int(pkv.get_seq_length())
+            except Exception:
+                pass
+        if isinstance(pkv, (tuple, list)) and len(pkv) > 0:
+            first = pkv[0]
+            if isinstance(first, (tuple, list)) and len(first) > 0 and hasattr(first[0], "shape"):
+                return int(first[0].shape[-2])
+        return 0
+
+    gpt_inf.kv_cache = True
+    if getattr(gpt_inf, "config", None) is not None:
+        gpt_inf.config.use_cache = True
+    if getattr(gpt_inf, "transformer", None) is not None and getattr(gpt_inf.transformer, "config", None) is not None:
+        gpt_inf.transformer.config.use_cache = True
+
+    def _safe_prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+        if past_key_values is None:
+            past_key_values = kwargs.get("past", None)
+        token_type_ids = kwargs.get("token_type_ids", None)
+        past_len = _get_past_len(past_key_values)
+
+        if not getattr(self, "kv_cache", True):
+            past_key_values = None
+            past_len = 0
+
+        if past_len > 0:
+            input_ids = input_ids[:, -1].unsqueeze(-1)
+            if token_type_ids is not None:
+                token_type_ids = token_type_ids[:, -1].unsqueeze(-1)
+
+        attention_mask = kwargs.get("attention_mask", None)
+        position_ids = kwargs.get("position_ids", None)
+        if attention_mask is not None and position_ids is None:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_len > 0:
+                position_ids = position_ids[:, -1].unsqueeze(-1)
+        else:
+            position_ids = None
+
+        return {
+            "input_ids": input_ids,
+            "past_key_values": past_key_values,
+            "use_cache": True if getattr(self, "kv_cache", True) else kwargs.get("use_cache", False),
+            "position_ids": position_ids,
+            "attention_mask": attention_mask,
+            "token_type_ids": token_type_ids,
+        }
+
+    def _safe_forward(
+        self,
+        inputs_embeds=None,
+        past_key_values=None,
+        attention_mask=None,
+        token_type_ids=None,
+        position_ids=None,
+        head_mask=None,
+        input_ids=None,
+        encoder_hidden_states=None,
+        encoder_attention_mask=None,
+        labels=None,
+        use_cache=None,
+        output_attentions=None,
+        output_hidden_states=None,
+        return_dict=None,
+        **kwargs,
+    ):
+        cached_prefix = getattr(self, "cached_prefix_emb", None)
+        if cached_prefix is None:
+            cached_prefix = getattr(self, "cached_mel_emb", None)
+        assert cached_prefix is not None
+        assert inputs_embeds is None
+        assert labels is None
+
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        if use_cache is None:
+            use_cache = bool(getattr(self, "kv_cache", True))
+
+        prefix_len = int(cached_prefix.shape[1])
+        past_len = _get_past_len(past_key_values)
+
+        if past_len == 0:
+            if input_ids.shape[1] > prefix_len:
+                gen_inputs = input_ids[:, prefix_len:]
+            else:
+                gen_inputs = input_ids
+            gen_emb = self.embeddings(gen_inputs)
+            gen_emb = gen_emb + self.pos_embedding(gen_emb)
+            if cached_prefix.shape[0] != gen_emb.shape[0]:
+                prefix_emb = cached_prefix.repeat_interleave(
+                    gen_emb.shape[0] // cached_prefix.shape[0], 0
+                )
+            else:
+                prefix_emb = cached_prefix
+            emb = torch.cat([prefix_emb, gen_emb], dim=1)
+
+            if attention_mask is not None and attention_mask.shape[1] < emb.shape[1]:
+                pad_len = emb.shape[1] - attention_mask.shape[1]
+                prefix_mask = torch.ones(
+                    (attention_mask.shape[0], pad_len),
+                    dtype=attention_mask.dtype,
+                    device=attention_mask.device,
+                )
+                attention_mask = torch.cat([prefix_mask, attention_mask], dim=1)
+                position_ids = None
+        else:
+            emb = self.embeddings(input_ids)
+            pos_idx = max(0, past_len - prefix_len)
+            emb = emb + self.pos_embedding.get_fixed_embedding(pos_idx, input_ids.device)
+
+            expected_mask_len = past_len + int(input_ids.shape[1])
+            if attention_mask is not None and attention_mask.shape[1] < expected_mask_len:
+                pad_len = expected_mask_len - attention_mask.shape[1]
+                extra_mask = torch.ones(
+                    (attention_mask.shape[0], pad_len),
+                    dtype=attention_mask.dtype,
+                    device=attention_mask.device,
+                )
+                attention_mask = torch.cat([extra_mask, attention_mask], dim=1)
+                position_ids = None
+
+        tf_kwargs = {
+            "inputs_embeds": emb,
+            "past_key_values": past_key_values,
+            "attention_mask": attention_mask,
+            "token_type_ids": token_type_ids,
+            "position_ids": position_ids,
+            "head_mask": head_mask,
+            "encoder_hidden_states": encoder_hidden_states,
+            "encoder_attention_mask": encoder_attention_mask,
+            "use_cache": use_cache,
+            "output_attentions": output_attentions,
+            "output_hidden_states": output_hidden_states,
+            "return_dict": return_dict,
+        }
+        if not tf_accepts_kwargs:
+            tf_kwargs = {k: v for k, v in tf_kwargs.items() if k in tf_param_names}
+
+        transformer_outputs = self.transformer(**tf_kwargs)
+        hidden_states = transformer_outputs[0]
+        lm_logits = self.lm_head(hidden_states)
+
+        if not return_dict:
+            return (lm_logits,) + transformer_outputs[1:]
+
+        out_kwargs = {
+            "loss": None,
+            "logits": lm_logits,
+            "past_key_values": getattr(transformer_outputs, "past_key_values", None),
+            "hidden_states": getattr(transformer_outputs, "hidden_states", None),
+            "attentions": getattr(transformer_outputs, "attentions", None),
+            "cross_attentions": getattr(transformer_outputs, "cross_attentions", None),
+        }
+        out_kwargs = {k: v for k, v in out_kwargs.items() if k in out_param_names}
+        return _CausalLMOutput(**out_kwargs)
+
+    gpt_inf.prepare_inputs_for_generation = types.MethodType(_safe_prepare_inputs_for_generation, gpt_inf)
+    gpt_inf.forward = types.MethodType(_safe_forward, gpt_inf)
+    print("[viXTTS] Da kich hoat ban va tuong thich GPT2InferenceModel (past_key_values/DynamicCache).")
+
+
 def get_vixtts():
-    """Tai va khoi tao mo hinh tieng Viet capleaf/viXTTS (tuong thich PyTorch 2.6+)."""
+    """Tai va khoi tao mo hinh tieng Viet capleaf/viXTTS (tuong thich PyTorch 2.6+ & transformers 4.43-5.x)."""
     global _vixtts_bundle
     if _vixtts_bundle is not None:
         return _vixtts_bundle
@@ -220,6 +408,8 @@ def get_vixtts():
 
     config = XttsConfig()
     config.load_json(str(config_path))
+    if hasattr(config, "model_args") and hasattr(config.model_args, "kv_cache"):
+        config.model_args.kv_cache = True
     model = Xtts.init_from_config(config)
 
     # Tuong thich PyTorch 2.6+ (mac dinh weights_only=True chan checkpoint XTTS cu)
@@ -242,6 +432,7 @@ def get_vixtts():
 
     model.to(DEVICE)
     model.eval()
+    _patch_gpt_inference_compat(model)
 
     # Bao dam tuong thich ma ngon ngu 'vi' tren moi ban coqui-tts tu PyPI
     if hasattr(config, "languages") and isinstance(config.languages, list) and "vi" not in config.languages:
@@ -300,7 +491,7 @@ def health():
     gpu_name = torch.cuda.get_device_name(0) if DEVICE == "cuda" else DEVICE.upper()
     return {
         "ok": True,
-        "version": "1.2.0",
+        "version": "1.3.0",
         "device": gpu_name,
         "models": models,
     }
@@ -412,7 +603,7 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("VOICE_STUDIO_PORT", "8765"))
-    print(f"Voice Studio Local AI Server v1.2 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
+    print(f"Voice Studio Local AI Server v1.3 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
     uvicorn.run(app, host="127.0.0.1", port=port)
 `;
 
