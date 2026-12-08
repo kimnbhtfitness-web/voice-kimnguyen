@@ -9,6 +9,7 @@ pydub>=0.25.1
 
 # Dong co nhan ban giong tieng Viet (viXTTS dua tren Coqui XTTS-v2):
 coqui-tts>=0.25.0
+transformers>=4.43.0,<4.50.0
 
 # Tuy chon neu muon dung them F5-TTS tieng Viet:
 # pip install f5-tts
