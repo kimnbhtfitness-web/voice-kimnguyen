@@ -245,9 +245,12 @@ export function TtsWorkspace({
     } catch {
       setStatusNotice({
         type: "error",
-        message: `Không thể kết nối máy chủ AI Local tại ${baseUrl}. Hãy đảm bảo bạn đang chạy "python local_voice_server.py" trên máy tính.`,
+        message:
+          localConnection.status === "connected"
+            ? `Máy chủ Local đã kết nối nhưng gặp lỗi trong lúc tạo giọng (hoặc đang chạy bản local_voice_server.py cũ). Hãy xem chi tiết lỗi trong cửa sổ đen hoặc tải lại tệp local_voice_server.py bản mới (v1.1) ở tab Cài Đặt API.`
+            : `Không thể kết nối máy chủ AI Local tại ${baseUrl}. Hãy đảm bảo bạn đang chạy "python local_voice_server.py" trên máy tính.`,
         actionTab: "settings",
-        actionLabel: "Mở hướng dẫn Local AI",
+        actionLabel: "Mở cài đặt Local AI",
       });
     } finally {
       setIsGenerating(false);
