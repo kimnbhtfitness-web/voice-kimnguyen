@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Cpu,
   Download,
+  FileText,
+  Layers,
   Loader2,
   Play,
   RotateCcw,
@@ -32,6 +34,14 @@ import {
 } from "../lib/storage";
 import { getLocalAudioSamples } from "../lib/localAudioDb";
 import {
+  ScriptChunk,
+  downloadSrtFile,
+  normalizeVietnameseForOfflineTts,
+  splitScriptIntoChunks,
+  splitTextForOptimization,
+  stitchAudioBlobsToWav,
+} from "../lib/audioStitcher";
+import {
   DiagnosticQuickAction,
   DiagnosticReport,
   LocalJobStatus,
@@ -60,11 +70,22 @@ interface TtsWorkspaceProps {
   onNavigateTab: (tab: TabId) => void;
 }
 
+interface BatchProgress {
+  currentChunk: number;
+  totalChunks: number;
+  completedChunks: number;
+  avgChunkSec: number | null;
+  currentText: string;
+  stageLabel: string;
+}
+
 const SAMPLE_VIETNAMESE_SCRIPT =
   "Chào mừng bạn quay trở lại với bản tin công nghệ buổi sáng nay. Trong 5 phút tới, chúng ta sẽ cùng điểm qua 3 xu hướng AI nổi bật nhất giúp tiết kiệm 50% thời gian làm việc mỗi ngày, đặc biệt là ứng dụng giọng nói tự nhiên cho video và podcast cá nhân.";
 
-const LOCAL_TIMEOUT_MS = 150_000;
-const LOCAL_SLOW_WARNING_SEC = 35;
+const LOCAL_CHUNK_TIMEOUT_MS = 110_000;
+const CLOUD_CHUNK_TIMEOUT_MS = 45_000;
+const OPTIMIZE_SECTION_TIMEOUT_MS = 28_000;
+const LOCAL_SLOW_WARNING_SEC = 55;
 
 export function TtsWorkspace({
   profiles,
@@ -82,10 +103,14 @@ export function TtsWorkspace({
   const [text, setText] = useState("");
   const [previousRawText, setPreviousRawText] = useState<string | null>(null);
   const [settings, setSettings] = useState<VoiceSettings>(DEFAULT_VOICE_SETTINGS);
+  const [autoCleanSymbols, setAutoCleanSymbols] = useState(true);
 
   const [isOptimizing, setIsOptimizing] = useState(false);
+  const [optimizeProgressText, setOptimizeProgressText] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [chunkElapsedSec, setChunkElapsedSec] = useState(0);
+  const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
   const [liveLocalStatus, setLiveLocalStatus] = useState<LocalJobStatus | null>(null);
   const [autoPlayKey, setAutoPlayKey] = useState("");
 
@@ -98,9 +123,10 @@ export function TtsWorkspace({
   const [selfCheckItems, setSelfCheckItems] = useState<SystemCheckItem[]>([]);
 
   const abortControllerRef = useRef<AbortController | null>(null);
-  const abortReasonRef = useRef<"user" | "timeout" | null>(null);
+  const abortReasonRef = useRef<"user" | "partial" | "timeout" | null>(null);
   const liveLocalStatusRef = useRef<LocalJobStatus | null>(null);
   const elapsedSecRef = useRef(0);
+  const chunkStartMsRef = useRef(0);
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || profiles[0] || null,
@@ -109,11 +135,25 @@ export function TtsWorkspace({
 
   const isLocalProfile = selectedProfile?.engine === "local";
   const isGeminiProfile = selectedProfile?.engine === "gemini";
+  const isLocalCpu =
+    isLocalProfile && (!localConnection.device || localConnection.device.toUpperCase() === "CPU");
 
   const activeRecording = useMemo(
     () => recordings.find((r) => r.id === activeRecordingId) || recordings[0] || null,
     [recordings, activeRecordingId]
   );
+
+  const chunkLimitForEngine = useMemo(() => {
+    if (isLocalProfile) return isLocalCpu ? 135 : 230;
+    if (isGeminiProfile) return 900;
+    return 1800;
+  }, [isLocalProfile, isLocalCpu, isGeminiProfile]);
+
+  const plannedChunks = useMemo<ScriptChunk[]>(() => {
+    const trimmed = text.trim();
+    if (!trimmed) return [];
+    return splitScriptIntoChunks(trimmed, chunkLimitForEngine);
+  }, [text, chunkLimitForEngine]);
 
   const charCount = text.length;
   const wordCount = useMemo(() => countWords(text), [text]);
@@ -122,28 +162,32 @@ export function TtsWorkspace({
     [text, settings.speed]
   );
 
-  // Clean up pending request on unmount
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
     };
   }, []);
 
-  // Track elapsed time while generating
+  // Track total & current-chunk elapsed time while generating
   useEffect(() => {
     if (!isGenerating) {
       setElapsedSec(0);
+      setChunkElapsedSec(0);
       elapsedSecRef.current = 0;
+      setBatchProgress(null);
       setLiveLocalStatus(null);
       liveLocalStatusRef.current = null;
       return;
     }
 
     const started = Date.now();
+    chunkStartMsRef.current = started;
     const timer = window.setInterval(() => {
-      const sec = Math.floor((Date.now() - started) / 1000);
-      elapsedSecRef.current = sec;
-      setElapsedSec(sec);
+      const now = Date.now();
+      const totalSec = Math.floor((now - started) / 1000);
+      elapsedSecRef.current = totalSec;
+      setElapsedSec(totalSec);
+      setChunkElapsedSec(Math.floor((now - chunkStartMsRef.current) / 1000));
     }, 500);
 
     return () => window.clearInterval(timer);
@@ -187,9 +231,9 @@ export function TtsWorkspace({
     }
   };
 
-  const handleCancelGeneration = () => {
+  const handleCancelGeneration = (savePartial = false) => {
     if (abortControllerRef.current) {
-      abortReasonRef.current = "user";
+      abortReasonRef.current = savePartial ? "partial" : "user";
       abortControllerRef.current.abort();
     }
   };
@@ -213,62 +257,95 @@ export function TtsWorkspace({
     setDiagnosticReport(null);
     setLastFailedOp(null);
 
+    const sections = splitTextForOptimization(trimmed, 2200);
+    const optimizedParts: string[] = [];
+
     try {
-      const response = await fetch("/api/optimize-speech", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: trimmed,
-          styleNote: selectedProfile?.styleNote || "",
-        }),
-      });
-
-      const rawBody = await response.text();
-      let parsed: Record<string, unknown> | null = null;
-      try {
-        parsed = JSON.parse(rawBody) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-
-      if (!response.ok || !parsed) {
-        setLastFailedOp("optimize");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "gemini_optimize",
-            response,
-            rawBody,
-            parsedJson: parsed,
-          })
+      for (let i = 0; i < sections.length; i++) {
+        setOptimizeProgressText(
+          sections.length > 1
+            ? `Đang tối ưu phần ${i + 1}/${sections.length} bằng Gemini...`
+            : "Đang tối ưu bằng Gemini..."
         );
-        return;
+
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), OPTIMIZE_SECTION_TIMEOUT_MS);
+
+        let response: Response;
+        try {
+          response = await fetch("/api/optimize-speech", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: sections[i],
+              styleNote: selectedProfile?.styleNote || "",
+            }),
+            signal: controller.signal,
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+
+        const rawBody = await response.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+
+        if (!response.ok || !parsed || typeof parsed.optimizedText !== "string" || !parsed.optimizedText.trim()) {
+          setLastFailedOp("optimize");
+          setDiagnosticReport(
+            classifyBackendApiError({
+              feature: "gemini_optimize",
+              response,
+              rawBody,
+              parsedJson: parsed,
+            })
+          );
+          return;
+        }
+
+        optimizedParts.push(parsed.optimizedText.trim());
       }
 
-      if (typeof parsed.optimizedText === "string" && parsed.optimizedText.trim()) {
-        setPreviousRawText(text);
-        setText(parsed.optimizedText.trim());
-        setSuccessNotice("Đã tối ưu câu chữ và nhịp ngắt nghỉ tự nhiên bằng Gemini.");
-      } else {
-        setLastFailedOp("optimize");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "gemini_optimize",
-            response,
-            rawBody,
-            parsedJson: parsed,
-          })
-        );
-      }
-    } catch (err: unknown) {
-      setLastFailedOp("optimize");
-      setDiagnosticReport(
-        classifyBackendApiError({
-          feature: "gemini_optimize",
-          thrownError: err,
-        })
+      setPreviousRawText(text);
+      setText(optimizedParts.join("\n\n"));
+      setSuccessNotice(
+        sections.length > 1
+          ? `Đã tối ưu toàn bộ kịch bản dài (${sections.length} phần) thành văn nói tiếng Việt mượt mà bằng Gemini.`
+          : "Đã tối ưu câu chữ, ký hiệu và nhịp ngắt nghỉ tự nhiên bằng Gemini."
       );
+    } catch (err: unknown) {
+      const isTimeout = (err as Error)?.name === "AbortError";
+      setLastFailedOp("optimize");
+      if (isTimeout) {
+        setDiagnosticReport({
+          severity: "warning",
+          code: "GEMINI_TIMEOUT",
+          title: "Gemini phản hồi chậm quá 28 giây",
+          cause: "Yêu cầu tối ưu văn bản vượt quá thời gian chờ phản hồi từ máy chủ.",
+          suggestions: [
+            "Bấm Thử lại ngay (thường lần gọi thứ 2 sẽ xong trong 2–4 giây).",
+            "Nếu đang dùng trên Vercel, hãy đảm bảo bạn đã Redeploy bản mới nhất và gắn biến GEMINI_API_KEY.",
+          ],
+          quickActions: [
+            { kind: "retry", label: "Thử lại", primary: true },
+            { kind: "run_self_check", label: "Kiểm tra lỗi hệ thống" },
+          ],
+        });
+      } else {
+        setDiagnosticReport(
+          classifyBackendApiError({
+            feature: "gemini_optimize",
+            thrownError: err,
+          })
+        );
+      }
     } finally {
       setIsOptimizing(false);
+      setOptimizeProgressText("");
     }
   };
 
@@ -277,6 +354,83 @@ export function TtsWorkspace({
       setText(previousRawText);
       setPreviousRawText(null);
       setSuccessNotice(null);
+    }
+  };
+
+  const finalizeStitchedRecording = async (params: {
+    completedSegments: { blob: Blob; text: string; isParagraphEnd: boolean }[];
+    profile: VoiceProfile;
+    engine: "local" | "gemini" | "elevenlabs";
+    fullScript: string;
+    totalPlannedChunks: number;
+    wasPartial: boolean;
+  }) => {
+    const { completedSegments, profile, engine, fullScript, totalPlannedChunks, wasPartial } = params;
+    const isSingleMp3 = engine === "elevenlabs" && completedSegments.length === 1;
+
+    let finalBlob: Blob;
+    let finalFormat: "wav" | "mp3" = "wav";
+    let subtitles: RecordingItem["subtitles"] = undefined;
+    let durationSec = 0;
+
+    if (isSingleMp3) {
+      finalBlob = completedSegments[0].blob;
+      finalFormat = "mp3";
+    } else {
+      setBatchProgress((prev) =>
+        prev ? { ...prev, stageLabel: "Đang ghép liền mạch các đoạn thành 1 tệp WAV + phụ đề .SRT..." } : prev
+      );
+      const stitched = await stitchAudioBlobsToWav(completedSegments, {
+        sentencePauseSec: 0.22,
+        paragraphPauseSec: 0.48,
+      });
+      finalBlob = stitched.wavBlob;
+      finalFormat = "wav";
+      subtitles = stitched.subtitles;
+      durationSec = stitched.durationSec;
+    }
+
+    const audioUrl = URL.createObjectURL(finalBlob);
+    const id = `rec-${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const usedText = wasPartial
+      ? completedSegments.map((s) => s.text).join(" ")
+      : fullScript;
+
+    const newRecording: RecordingItem = {
+      id,
+      audioUrl,
+      text: usedText,
+      voiceName: profile.name,
+      voiceId: profile.voiceId,
+      createdAt: Date.now(),
+      settings: { ...settings },
+      charCount: usedText.length,
+      format: finalFormat,
+      engine,
+      chunkCount: completedSegments.length,
+      subtitles,
+    };
+
+    onAddRecording(newRecording);
+    setAutoPlayKey(id);
+
+    const durLabel = durationSec > 0 ? ` (${formatDuration(Math.round(durationSec))})` : "";
+    if (wasPartial) {
+      setSuccessNotice(
+        `Đã dừng và ghép sẵn ${completedSegments.length}/${totalPlannedChunks} đoạn hoàn thành${durLabel}. Bạn có thể nghe và tải WAV + phụ đề .SRT ngay!`
+      );
+    } else if (completedSegments.length > 1) {
+      setSuccessNotice(
+        `Hoàn thành video dài! Đã ghép liền mạch ${completedSegments.length} đoạn${durLabel} trong ${Math.max(1, elapsedSecRef.current)} giây — có sẵn tệp WAV và phụ đề .SRT.`
+      );
+    } else {
+      setSuccessNotice(
+        engine === "local"
+          ? `Đã tạo âm thanh offline bằng ${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"}${durLabel} trong ${Math.max(1, elapsedSecRef.current)} giây.`
+          : engine === "gemini"
+            ? `Đã tạo âm thanh thành công bằng Gemini TTS${durLabel}. Bạn có thể nghe thử hoặc tải xuống (.wav / .srt).`
+            : "Đã tạo file âm thanh thành công. Bạn có thể nghe thử hoặc tải xuống định dạng MP3."
+      );
     }
   };
 
@@ -317,131 +471,210 @@ export function TtsWorkspace({
       return;
     }
 
+    const chunks = splitScriptIntoChunks(trimmed, isLocalCpu ? 135 : 230);
+    if (chunks.length === 0) return;
+
     setIsGenerating(true);
     setSuccessNotice(null);
     setDiagnosticReport(null);
     setLastFailedOp(null);
 
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-    abortReasonRef.current = null;
-    const timeoutId = window.setTimeout(() => {
-      abortReasonRef.current = "timeout";
-      controller.abort();
-    }, LOCAL_TIMEOUT_MS);
+    const completedSegments: { blob: Blob; text: string; isParagraphEnd: boolean }[] = [];
+    const chunkDurations: number[] = [];
 
     try {
-      const formData = new FormData();
-      formData.append("text", trimmed);
-      formData.append("model", localConfig.model);
-      formData.append("language", "vi");
-      formData.append("speed", String(settings.speed));
-      formData.append("trained_voice_id", sampleKey);
-      if (profile.refText) {
-        formData.append("ref_text", profile.refText);
-      }
-      for (const sampleEntry of storedSamples) {
-        formData.append(
-          "speaker_wav",
-          sampleEntry.blob,
-          sampleEntry.fileName || "speaker.webm"
-        );
-      }
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        const spokenChunkText = autoCleanSymbols
+          ? normalizeVietnameseForOfflineTts(chunk.text) || chunk.text
+          : chunk.text;
 
-      const response = await fetch(`${baseUrl}/tts`, {
-        method: "POST",
-        body: formData,
-        signal: controller.signal,
-      });
+        chunkStartMsRef.current = Date.now();
+        setChunkElapsedSec(0);
+        setBatchProgress({
+          currentChunk: i + 1,
+          totalChunks: chunks.length,
+          completedChunks: completedSegments.length,
+          avgChunkSec:
+            chunkDurations.length > 0
+              ? chunkDurations.reduce((a, b) => a + b, 0) / chunkDurations.length
+              : null,
+          currentText: chunk.text,
+          stageLabel:
+            chunks.length > 1
+              ? `Đang đọc đoạn ${i + 1}/${chunks.length} trên máy Local (${localConnection.device || "CPU"})...`
+              : `Đang tổng hợp giọng đọc trên máy Local (${localConnection.device || "CPU"})...`,
+        });
 
-      window.clearTimeout(timeoutId);
+        let chunkBlob: Blob | null = null;
+        let lastErrInfo: {
+          reason: "timeout" | "aborted" | "http_error" | "network_error" | "empty_audio";
+          detail?: string;
+          httpStatus?: number;
+        } | null = null;
 
-      if (!response.ok) {
-        let detail = "";
-        try {
-          const errJson = await response.json();
-          if (typeof errJson?.detail === "string") detail = errJson.detail;
-        } catch {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          const controller = new AbortController();
+          abortControllerRef.current = controller;
+          abortReasonRef.current = null;
+          const timeoutId = window.setTimeout(() => {
+            abortReasonRef.current = "timeout";
+            controller.abort();
+          }, LOCAL_CHUNK_TIMEOUT_MS);
+
           try {
-            detail = (await response.text()).slice(0, 300);
-          } catch {
-            // Ignore
+            const formData = new FormData();
+            formData.append("text", spokenChunkText);
+            formData.append("model", localConfig.model);
+            formData.append("language", "vi");
+            formData.append("speed", String(settings.speed));
+            formData.append("trained_voice_id", sampleKey);
+            if (profile.refText) {
+              formData.append("ref_text", profile.refText);
+            }
+            // Only send full reference audio blobs on chunk #1 (server caches trained_voice_id in RAM/.pt afterwards!)
+            if (i === 0 || attempt > 1) {
+              for (const sampleEntry of storedSamples) {
+                formData.append(
+                  "speaker_wav",
+                  sampleEntry.blob,
+                  sampleEntry.fileName || "speaker.webm"
+                );
+              }
+            } else {
+              formData.append(
+                "speaker_wav",
+                storedSamples[0].blob,
+                storedSamples[0].fileName || "speaker.webm"
+              );
+            }
+
+            const response = await fetch(`${baseUrl}/tts`, {
+              method: "POST",
+              body: formData,
+              signal: controller.signal,
+            });
+            window.clearTimeout(timeoutId);
+
+            if (!response.ok) {
+              let detail = "";
+              try {
+                const errJson = await response.json();
+                if (typeof errJson?.detail === "string") detail = errJson.detail;
+              } catch {
+                try {
+                  detail = (await response.text()).slice(0, 300);
+                } catch {
+                  // Ignore
+                }
+              }
+              lastErrInfo = { reason: "http_error", detail, httpStatus: response.status };
+              if (response.status >= 500 && attempt < 2) {
+                await new Promise((r) => setTimeout(r, 800));
+                continue;
+              }
+              break;
+            }
+
+            const audioBlob = await response.blob();
+            if (!audioBlob || audioBlob.size < 100) {
+              lastErrInfo = { reason: "empty_audio" };
+              if (attempt < 2) continue;
+              break;
+            }
+
+            chunkBlob = audioBlob;
+            break;
+          } catch (err: unknown) {
+            window.clearTimeout(timeoutId);
+            const isAbort = (err as Error)?.name === "AbortError";
+            if (isAbort && (abortReasonRef.current === "user" || abortReasonRef.current === "partial")) {
+              if (abortReasonRef.current === "partial" && completedSegments.length > 0) {
+                await finalizeStitchedRecording({
+                  completedSegments,
+                  profile,
+                  engine: "local",
+                  fullScript: trimmed,
+                  totalPlannedChunks: chunks.length,
+                  wasPartial: true,
+                });
+                return;
+              }
+              const health = await probeLocalServerHealth(baseUrl, 2500);
+              setLastFailedOp("generate");
+              setDiagnosticReport(
+                classifyLocalTtsError({
+                  reason: "aborted",
+                  elapsedSec: elapsedSecRef.current,
+                  text: chunk.text,
+                  health,
+                  lastJobStatus: liveLocalStatusRef.current,
+                })
+              );
+              return;
+            }
+            lastErrInfo = {
+              reason: isAbort ? "timeout" : "network_error",
+              detail: err instanceof Error ? err.message : "",
+            };
+            if (!isAbort && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 800));
+              continue;
+            }
+            break;
           }
         }
-        const health = await probeLocalServerHealth(baseUrl, 3000);
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyLocalTtsError({
-            reason: "http_error",
-            detail,
-            httpStatus: response.status,
-            elapsedSec: elapsedSecRef.current,
-            text: trimmed,
-            health,
-            lastJobStatus: liveLocalStatusRef.current,
-          })
-        );
-        return;
+
+        if (!chunkBlob) {
+          // If earlier chunks already succeeded, auto-save partial audio so user loses ZERO work!
+          if (completedSegments.length > 0) {
+            await finalizeStitchedRecording({
+              completedSegments,
+              profile,
+              engine: "local",
+              fullScript: trimmed,
+              totalPlannedChunks: chunks.length,
+              wasPartial: true,
+            });
+          }
+          const health = await probeLocalServerHealth(baseUrl, 3000);
+          setLastFailedOp("generate");
+          setDiagnosticReport(
+            classifyLocalTtsError({
+              reason: lastErrInfo?.reason || "http_error",
+              detail:
+                lastErrInfo?.detail ||
+                (completedSegments.length > 0
+                  ? `Dừng ở đoạn ${i + 1}/${chunks.length} (đã tự động lưu ${completedSegments.length} đoạn trước đó).`
+                  : undefined),
+              httpStatus: lastErrInfo?.httpStatus,
+              elapsedSec: Math.floor((Date.now() - chunkStartMsRef.current) / 1000),
+              text: chunk.text,
+              health,
+              lastJobStatus: liveLocalStatusRef.current,
+            })
+          );
+          return;
+        }
+
+        const secForChunk = Math.max(1, (Date.now() - chunkStartMsRef.current) / 1000);
+        chunkDurations.push(secForChunk);
+        completedSegments.push({
+          blob: chunkBlob,
+          text: chunk.text,
+          isParagraphEnd: chunk.isParagraphEnd,
+        });
       }
 
-      const audioBlob = await response.blob();
-      if (!audioBlob || audioBlob.size < 100) {
-        const health = await probeLocalServerHealth(baseUrl, 3000);
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyLocalTtsError({
-            reason: "empty_audio",
-            elapsedSec: elapsedSecRef.current,
-            text: trimmed,
-            health,
-            lastJobStatus: liveLocalStatusRef.current,
-          })
-        );
-        return;
-      }
-
-      const audioUrl = URL.createObjectURL(audioBlob);
-      const id = `rec-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-      const newRecording: RecordingItem = {
-        id,
-        audioUrl,
-        text: trimmed,
-        voiceName: profile.name,
-        voiceId: profile.voiceId,
-        createdAt: Date.now(),
-        settings: { ...settings },
-        charCount: trimmed.length,
-        format: "wav",
+      await finalizeStitchedRecording({
+        completedSegments,
+        profile,
         engine: "local",
-      };
-
-      onAddRecording(newRecording);
-      setAutoPlayKey(id);
-      setSuccessNotice(
-        `Đã tạo âm thanh offline bằng ${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} trong ${Math.max(1, elapsedSecRef.current)} giây.`
-      );
-    } catch (err: unknown) {
-      window.clearTimeout(timeoutId);
-      const isAbort = (err as Error)?.name === "AbortError";
-      const health = await probeLocalServerHealth(baseUrl, 3000);
-      setLastFailedOp("generate");
-      setDiagnosticReport(
-        classifyLocalTtsError({
-          reason: isAbort
-            ? abortReasonRef.current === "timeout"
-              ? "timeout"
-              : "aborted"
-            : "network_error",
-          detail: err instanceof Error ? err.message : "",
-          elapsedSec: elapsedSecRef.current,
-          text: trimmed,
-          health,
-          lastJobStatus: liveLocalStatusRef.current,
-        })
-      );
+        fullScript: trimmed,
+        totalPlannedChunks: chunks.length,
+        wasPartial: false,
+      });
     } finally {
-      window.clearTimeout(timeoutId);
       abortControllerRef.current = null;
       abortReasonRef.current = null;
       setIsGenerating(false);
@@ -449,81 +682,310 @@ export function TtsWorkspace({
   };
 
   const handleGenerateGeminiAudio = async (trimmed: string, profile: VoiceProfile) => {
+    const chunks = splitScriptIntoChunks(trimmed, 900);
+    if (chunks.length === 0) return;
+
     setIsGenerating(true);
     setSuccessNotice(null);
     setDiagnosticReport(null);
     setLastFailedOp(null);
 
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const completedSegments: { blob: Blob; text: string; isParagraphEnd: boolean }[] = [];
+    const chunkDurations: number[] = [];
 
     try {
-      const response = await fetch("/api/gemini/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: trimmed,
-          voiceName: profile.voiceId || "Kore",
-          styleNote: profile.styleNote || "",
-          speed: settings.speed,
-        }),
-        signal: controller.signal,
-      });
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        chunkStartMsRef.current = Date.now();
+        setChunkElapsedSec(0);
+        setBatchProgress({
+          currentChunk: i + 1,
+          totalChunks: chunks.length,
+          completedChunks: completedSegments.length,
+          avgChunkSec:
+            chunkDurations.length > 0
+              ? chunkDurations.reduce((a, b) => a + b, 0) / chunkDurations.length
+              : null,
+          currentText: chunk.text,
+          stageLabel:
+            chunks.length > 1
+              ? `Đang tạo đoạn ${i + 1}/${chunks.length} bằng Gemini TTS...`
+              : "Đang tổng hợp giọng nói bằng Gemini TTS...",
+        });
 
-      if (!response.ok) {
-        const rawBody = await response.text();
-        let parsed: Record<string, unknown> | null = null;
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        abortReasonRef.current = null;
+        const timeoutId = window.setTimeout(() => {
+          abortReasonRef.current = "timeout";
+          controller.abort();
+        }, CLOUD_CHUNK_TIMEOUT_MS);
+
         try {
-          parsed = JSON.parse(rawBody) as Record<string, unknown>;
-        } catch {
-          parsed = null;
+          const response = await fetch("/api/gemini/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: chunk.text,
+              voiceName: profile.voiceId || "Kore",
+              styleNote: profile.styleNote || "",
+              speed: settings.speed,
+            }),
+            signal: controller.signal,
+          });
+          window.clearTimeout(timeoutId);
+
+          if (!response.ok) {
+            const rawBody = await response.text();
+            let parsed: Record<string, unknown> | null = null;
+            try {
+              parsed = JSON.parse(rawBody) as Record<string, unknown>;
+            } catch {
+              parsed = null;
+            }
+            if (completedSegments.length > 0) {
+              await finalizeStitchedRecording({
+                completedSegments,
+                profile,
+                engine: "gemini",
+                fullScript: trimmed,
+                totalPlannedChunks: chunks.length,
+                wasPartial: true,
+              });
+            }
+            setLastFailedOp("generate");
+            setDiagnosticReport(
+              classifyBackendApiError({
+                feature: "gemini_tts",
+                response,
+                rawBody,
+                parsedJson: parsed,
+              })
+            );
+            return;
+          }
+
+          const audioBlob = await response.blob();
+          chunkDurations.push(Math.max(1, (Date.now() - chunkStartMsRef.current) / 1000));
+          completedSegments.push({
+            blob: audioBlob,
+            text: chunk.text,
+            isParagraphEnd: chunk.isParagraphEnd,
+          });
+        } catch (err: unknown) {
+          window.clearTimeout(timeoutId);
+          const isAbort = (err as Error)?.name === "AbortError";
+          if (isAbort && abortReasonRef.current === "partial" && completedSegments.length > 0) {
+            await finalizeStitchedRecording({
+              completedSegments,
+              profile,
+              engine: "gemini",
+              fullScript: trimmed,
+              totalPlannedChunks: chunks.length,
+              wasPartial: true,
+            });
+            return;
+          }
+          if (isAbort && abortReasonRef.current === "user") {
+            return;
+          }
+          if (completedSegments.length > 0) {
+            await finalizeStitchedRecording({
+              completedSegments,
+              profile,
+              engine: "gemini",
+              fullScript: trimmed,
+              totalPlannedChunks: chunks.length,
+              wasPartial: true,
+            });
+          }
+          setLastFailedOp("generate");
+          setDiagnosticReport(
+            classifyBackendApiError({
+              feature: "gemini_tts",
+              thrownError: err,
+            })
+          );
+          return;
         }
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "gemini_tts",
-            response,
-            rawBody,
-            parsedJson: parsed,
-          })
-        );
-        return;
       }
 
-      const audioBlob = await response.blob();
-      const audioUrl = URL.createObjectURL(audioBlob);
-      const id = `rec-gemini-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-      const newRecording: RecordingItem = {
-        id,
-        audioUrl,
-        text: trimmed,
-        voiceName: profile.name,
-        voiceId: profile.voiceId,
-        createdAt: Date.now(),
-        settings: { ...settings },
-        charCount: trimmed.length,
-        format: "wav",
+      await finalizeStitchedRecording({
+        completedSegments,
+        profile,
         engine: "gemini",
-      };
-
-      onAddRecording(newRecording);
-      setAutoPlayKey(id);
-      setSuccessNotice(
-        "Đã tạo âm thanh thành công bằng Gemini TTS tích hợp sẵn. Bạn có thể nghe thử hoặc tải xuống (.wav)."
-      );
-    } catch (err: unknown) {
-      if ((err as Error)?.name !== "AbortError") {
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "gemini_tts",
-            thrownError: err,
-          })
-        );
-      }
+        fullScript: trimmed,
+        totalPlannedChunks: chunks.length,
+        wasPartial: false,
+      });
     } finally {
       abortControllerRef.current = null;
+      abortReasonRef.current = null;
+      setIsGenerating(false);
+    }
+  };
+
+  const handleGenerateElevenLabsAudio = async (trimmed: string, profile: VoiceProfile) => {
+    if (!apiKey.trim()) {
+      setLastFailedOp("generate");
+      setDiagnosticReport({
+        severity: "error",
+        code: "MISSING_API_KEY",
+        title: "Chưa cấu hình ElevenLabs API Key",
+        cause: `Hồ sơ "${profile.name}" sử dụng ElevenLabs Cloud nhưng bạn chưa lưu API Key.`,
+        suggestions: [
+          "Nhập ElevenLabs API Key trong tab Cài Đặt API → ElevenLabs API.",
+          "Hoặc chuyển sang hồ sơ giọng [Offline] Local AI / [Gemini] tích hợp sẵn để không cần ElevenLabs Key.",
+        ],
+        quickActions: [
+          { kind: "navigate_settings", label: "Mở Cài Đặt API", primary: true, targetTab: "settings" },
+          { kind: "switch_gemini_voice", label: "Chuyển sang giọng Gemini" },
+        ],
+      });
+      return;
+    }
+
+    const chunks = splitScriptIntoChunks(trimmed, 1800);
+    if (chunks.length === 0) return;
+
+    setIsGenerating(true);
+    setSuccessNotice(null);
+    setDiagnosticReport(null);
+    setLastFailedOp(null);
+
+    const completedSegments: { blob: Blob; text: string; isParagraphEnd: boolean }[] = [];
+    const chunkDurations: number[] = [];
+
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        chunkStartMsRef.current = Date.now();
+        setChunkElapsedSec(0);
+        setBatchProgress({
+          currentChunk: i + 1,
+          totalChunks: chunks.length,
+          completedChunks: completedSegments.length,
+          avgChunkSec:
+            chunkDurations.length > 0
+              ? chunkDurations.reduce((a, b) => a + b, 0) / chunkDurations.length
+              : null,
+          currentText: chunk.text,
+          stageLabel:
+            chunks.length > 1
+              ? `Đang tạo đoạn ${i + 1}/${chunks.length} trên ElevenLabs...`
+              : "Đang tổng hợp giọng nói từ ElevenLabs...",
+        });
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        abortReasonRef.current = null;
+        const timeoutId = window.setTimeout(() => {
+          abortReasonRef.current = "timeout";
+          controller.abort();
+        }, CLOUD_CHUNK_TIMEOUT_MS);
+
+        try {
+          const response = await fetch("/api/elevenlabs/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              apiKey: apiKey.trim(),
+              voiceId: profile.voiceId,
+              text: chunk.text,
+              stability: settings.stability,
+              similarityBoost: settings.similarityBoost,
+              speed: settings.speed,
+            }),
+            signal: controller.signal,
+          });
+          window.clearTimeout(timeoutId);
+
+          if (!response.ok) {
+            const rawBody = await response.text();
+            let parsed: Record<string, unknown> | null = null;
+            try {
+              parsed = JSON.parse(rawBody) as Record<string, unknown>;
+            } catch {
+              parsed = null;
+            }
+            if (completedSegments.length > 0) {
+              await finalizeStitchedRecording({
+                completedSegments,
+                profile,
+                engine: "elevenlabs",
+                fullScript: trimmed,
+                totalPlannedChunks: chunks.length,
+                wasPartial: true,
+              });
+            }
+            setLastFailedOp("generate");
+            setDiagnosticReport(
+              classifyBackendApiError({
+                feature: "elevenlabs_tts",
+                response,
+                rawBody,
+                parsedJson: parsed,
+              })
+            );
+            return;
+          }
+
+          const audioBlob = await response.blob();
+          chunkDurations.push(Math.max(1, (Date.now() - chunkStartMsRef.current) / 1000));
+          completedSegments.push({
+            blob: audioBlob,
+            text: chunk.text,
+            isParagraphEnd: chunk.isParagraphEnd,
+          });
+        } catch (err: unknown) {
+          window.clearTimeout(timeoutId);
+          const isAbort = (err as Error)?.name === "AbortError";
+          if (isAbort && abortReasonRef.current === "partial" && completedSegments.length > 0) {
+            await finalizeStitchedRecording({
+              completedSegments,
+              profile,
+              engine: "elevenlabs",
+              fullScript: trimmed,
+              totalPlannedChunks: chunks.length,
+              wasPartial: true,
+            });
+            return;
+          }
+          if (isAbort && abortReasonRef.current === "user") {
+            return;
+          }
+          if (completedSegments.length > 0) {
+            await finalizeStitchedRecording({
+              completedSegments,
+              profile,
+              engine: "elevenlabs",
+              fullScript: trimmed,
+              totalPlannedChunks: chunks.length,
+              wasPartial: true,
+            });
+          }
+          setLastFailedOp("generate");
+          setDiagnosticReport(
+            classifyBackendApiError({
+              feature: "elevenlabs_tts",
+              thrownError: err,
+            })
+          );
+          return;
+        }
+      }
+
+      await finalizeStitchedRecording({
+        completedSegments,
+        profile,
+        engine: "elevenlabs",
+        fullScript: trimmed,
+        totalPlannedChunks: chunks.length,
+        wasPartial: false,
+      });
+    } finally {
+      abortControllerRef.current = null;
+      abortReasonRef.current = null;
       setIsGenerating(false);
     }
   };
@@ -566,104 +1028,7 @@ export function TtsWorkspace({
       return;
     }
 
-    if (!apiKey.trim()) {
-      setLastFailedOp("generate");
-      setDiagnosticReport({
-        severity: "error",
-        code: "MISSING_API_KEY",
-        title: "Chưa cấu hình ElevenLabs API Key",
-        cause: `Hồ sơ "${selectedProfile.name}" sử dụng ElevenLabs Cloud nhưng bạn chưa lưu API Key.`,
-        suggestions: [
-          "Nhập ElevenLabs API Key trong tab Cài Đặt API → ElevenLabs API.",
-          "Hoặc chuyển sang hồ sơ giọng [Offline] Local AI / [Gemini] tích hợp sẵn để không cần ElevenLabs Key.",
-        ],
-        quickActions: [
-          { kind: "navigate_settings", label: "Mở Cài Đặt API", primary: true, targetTab: "settings" },
-          { kind: "switch_gemini_voice", label: "Chuyển sang giọng Gemini" },
-        ],
-      });
-      return;
-    }
-
-    setIsGenerating(true);
-    setSuccessNotice(null);
-    setDiagnosticReport(null);
-    setLastFailedOp(null);
-
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    try {
-      const response = await fetch("/api/elevenlabs/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          apiKey: apiKey.trim(),
-          voiceId: selectedProfile.voiceId,
-          text: trimmed,
-          stability: settings.stability,
-          similarityBoost: settings.similarityBoost,
-          speed: settings.speed,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const rawBody = await response.text();
-        let parsed: Record<string, unknown> | null = null;
-        try {
-          parsed = JSON.parse(rawBody) as Record<string, unknown>;
-        } catch {
-          parsed = null;
-        }
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "elevenlabs_tts",
-            response,
-            rawBody,
-            parsedJson: parsed,
-          })
-        );
-        return;
-      }
-
-      const audioBlob = await response.blob();
-      const audioUrl = URL.createObjectURL(audioBlob);
-      const id = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-      const newRecording: RecordingItem = {
-        id,
-        audioUrl,
-        text: trimmed,
-        voiceName: selectedProfile.name,
-        voiceId: selectedProfile.voiceId,
-        createdAt: Date.now(),
-        settings: { ...settings },
-        charCount: trimmed.length,
-        format: "mp3",
-        engine: "elevenlabs",
-      };
-
-      onAddRecording(newRecording);
-      setAutoPlayKey(id);
-      setSuccessNotice(
-        "Đã tạo file âm thanh thành công. Bạn có thể nghe thử hoặc tải xuống định dạng MP3."
-      );
-    } catch (err: unknown) {
-      if ((err as Error)?.name !== "AbortError") {
-        setLastFailedOp("generate");
-        setDiagnosticReport(
-          classifyBackendApiError({
-            feature: "elevenlabs_tts",
-            thrownError: err,
-          })
-        );
-      }
-    } finally {
-      abortControllerRef.current = null;
-      setIsGenerating(false);
-    }
+    await handleGenerateElevenLabsAudio(trimmed, selectedProfile);
   };
 
   const handleQuickAction = (action: DiagnosticQuickAction) => {
@@ -746,6 +1111,21 @@ export function TtsWorkspace({
       ? Math.min(100, Math.round((liveLocalStatus.tokensGenerated / liveLocalStatus.maxTokens) * 100))
       : null;
 
+  const overallBatchPercent = useMemo(() => {
+    if (!batchProgress || batchProgress.totalChunks <= 0) return null;
+    const base = batchProgress.completedChunks / batchProgress.totalChunks;
+    const currentFrac =
+      tokenProgressPercent !== null ? (tokenProgressPercent / 100) / batchProgress.totalChunks : 0;
+    return Math.min(99, Math.round((base + currentFrac) * 100));
+  }, [batchProgress, tokenProgressPercent]);
+
+  const estimatedRemainingSec = useMemo(() => {
+    if (!batchProgress || !batchProgress.avgChunkSec) return null;
+    const remaining = Math.max(0, batchProgress.totalChunks - batchProgress.completedChunks);
+    if (remaining === 0) return 0;
+    return Math.max(1, Math.round(remaining * batchProgress.avgChunkSec - chunkElapsedSec));
+  }, [batchProgress, chunkElapsedSec]);
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-8 items-start">
       {/* Left column: Script Editor + Diagnostics + Audio Result & Session History */}
@@ -757,7 +1137,7 @@ export function TtsWorkspace({
                 Kịch bản đọc
               </h1>
               <p className="text-sm text-[#949CA9] mt-0.5">
-                Nhập văn bản tiếng Việt và tinh chỉnh nhịp nói trước khi tổng hợp giọng đọc.
+                Hỗ trợ video dài 2–10 phút: tự động chia đoạn chống treo, ghép 1 tệp WAV liền mạch và xuất phụ đề .SRT.
               </p>
             </div>
 
@@ -817,9 +1197,9 @@ export function TtsWorkspace({
             <textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Nhập hoặc dán kịch bản tiếng Việt của bạn vào đây... Ví dụ: lời dẫn video YouTube, bản tin podcast, thuyết minh khóa học hoặc quảng cáo."
-              rows={9}
-              className="w-full min-h-[220px] sm:min-h-[260px] bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#F1F3F5] placeholder:text-[#5B6373] resize-y focus:outline-none"
+              placeholder="Dán toàn bộ kịch bản video 2–10 phút của bạn vào đây... Hệ thống sẽ tự động chia nhỏ theo từng câu/đoạn, xử lý mượt không timeout và ghép liền mạch thành 1 file WAV + phụ đề .SRT."
+              rows={10}
+              className="w-full min-h-[240px] sm:min-h-[280px] bg-transparent px-5 pt-5 pb-3 text-[15px] leading-relaxed text-[#F1F3F5] placeholder:text-[#5B6373] resize-y focus:outline-none"
             />
 
             {/* Unboxed metadata footer strip */}
@@ -830,6 +1210,15 @@ export function TtsWorkspace({
                 <span>{wordCount.toLocaleString("vi-VN")} từ</span>
                 <span aria-hidden="true">·</span>
                 <span>Ước tính đọc ~{formatDuration(estimatedSeconds)}</span>
+                {plannedChunks.length > 1 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-400/90 inline-flex items-center gap-1">
+                      <Layers className="w-3 h-3" />
+                      <span>Tự chia {plannedChunks.length} đoạn</span>
+                    </span>
+                  </>
+                )}
               </div>
 
               <button
@@ -843,60 +1232,92 @@ export function TtsWorkspace({
                 ) : (
                   <Wand2 className="w-3.5 h-3.5 text-amber-400" />
                 )}
-                <span>{isOptimizing ? "Đang tối ưu bằng Gemini..." : "Tối ưu văn nói bằng Gemini"}</span>
+                <span>{isOptimizing ? optimizeProgressText || "Đang tối ưu..." : "Tối ưu văn nói bằng Gemini"}</span>
               </button>
             </div>
           </div>
 
-          {/* Live Progress & Stall Warning while Generating */}
+          {/* Live Long-Video Batch Progress & Partial Export Controls */}
           {isGenerating && (
             <div className="rounded-xl bg-[#12151C] border border-amber-500/30 p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
                   <div className="min-w-0">
                     <p className="text-xs font-semibold text-[#F1F3F5] truncate">
-                      {isLocalProfile
-                        ? liveLocalStatus?.message || "Đang gửi yêu cầu tới máy chủ Local AI..."
-                        : isGeminiProfile
-                          ? "Đang tổng hợp giọng nói bằng Gemini TTS..."
-                          : "Đang tổng hợp giọng nói từ ElevenLabs..."}
+                      {batchProgress?.stageLabel || "Đang tổng hợp giọng nói..."}
                     </p>
                     <p className="text-[11px] font-mono tabular-nums text-[#949CA9] mt-0.5">
-                      Thời gian đã chạy: {formatDuration(elapsedSec)}
-                      {isLocalProfile && localConnection.device ? ` · Thiết bị: ${localConnection.device}` : ""}
-                      {liveLocalStatus?.chunkTotal && liveLocalStatus.chunkTotal > 1
-                        ? ` · Đoạn ${liveLocalStatus.chunkIndex}/${liveLocalStatus.chunkTotal}`
+                      Đã chạy: {formatDuration(elapsedSec)}
+                      {batchProgress && batchProgress.totalChunks > 1
+                        ? ` · Xong ${batchProgress.completedChunks}/${batchProgress.totalChunks} đoạn (${overallBatchPercent ?? 0}%)`
+                        : ""}
+                      {estimatedRemainingSec !== null && estimatedRemainingSec > 0
+                        ? ` · Còn ~${formatDuration(estimatedRemainingSec)}`
                         : ""}
                     </p>
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleCancelGeneration}
-                  className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-red-950/60 border border-white/[0.1] hover:border-red-500/40 text-xs font-semibold text-[#F1F3F5] hover:text-red-200 inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Hủy</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {batchProgress && batchProgress.completedChunks > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleCancelGeneration(true)}
+                      className="h-8 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Dừng &amp; Lấy {batchProgress.completedChunks} đoạn</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleCancelGeneration(false)}
+                    className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-red-950/60 border border-white/[0.1] hover:border-red-500/40 text-xs font-semibold text-[#F1F3F5] hover:text-red-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>Hủy</span>
+                  </button>
+                </div>
               </div>
 
-              {tokenProgressPercent !== null && (
+              {/* Overall batch bar (multi-chunk) or token bar (single chunk) */}
+              {(overallBatchPercent !== null || tokenProgressPercent !== null) && (
                 <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                   <div
                     className="h-full bg-amber-500 transition-all duration-300"
-                    style={{ width: `${Math.max(4, tokenProgressPercent)}%` }}
+                    style={{
+                      width: `${Math.max(
+                        4,
+                        batchProgress && batchProgress.totalChunks > 1
+                          ? (overallBatchPercent ?? 4)
+                          : (tokenProgressPercent ?? 4)
+                      )}%`,
+                    }}
                   />
                 </div>
               )}
 
-              {isLocalProfile && elapsedSec >= LOCAL_SLOW_WARNING_SEC && (
+              {/* Current chunk preview + live Local server sub-status */}
+              {batchProgress?.currentText && (
+                <div className="text-[11px] text-[#949CA9] bg-[#0B0D11] border border-white/[0.06] rounded-lg px-3 py-2 flex flex-col gap-0.5">
+                  <span className="truncate text-[#C8CDD6]">
+                    Đoạn đang đọc: “{batchProgress.currentText}”
+                  </span>
+                  {isLocalProfile && liveLocalStatus?.message && (
+                    <span className="font-mono text-[#788191]">
+                      Máy Local: {liveLocalStatus.message}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {isLocalProfile && chunkElapsedSec >= LOCAL_SLOW_WARNING_SEC && (
                 <div className="rounded-lg bg-amber-950/30 border border-amber-500/25 px-3 py-2 text-xs text-amber-200/95 leading-relaxed">
-                  <span className="font-semibold">Phát hiện xử lý lâu ({elapsedSec}s): </span>
+                  <span className="font-semibold">Đoạn hiện tại đang xử lý lâu ({chunkElapsedSec}s): </span>
                   {liveLocalStatus
-                    ? `Máy Local vẫn đang chạy trên ${localConnection.device || "CPU"} (${liveLocalStatus.message}). Nếu thấy quá chậm, bạn có thể bấm Hủy và thử đoạn ngắn hơn.`
-                    : "Máy chủ Local chưa phản hồi tiến độ (/status) — rất có thể bạn đang chạy bản cũ hơn v1.5 hoặc mô hình bị kẹt trên CPU. Hãy bấm Hủy rồi tải local_voice_server_v1_5.py."}
+                    ? `Máy Local vẫn đang chạy trên ${localConnection.device || "CPU"} (${liveLocalStatus.message}). Lần đầu nạp mô hình sẽ lâu hơn các đoạn sau.`
+                    : "Máy chủ Local chưa phản hồi tiến độ (/status). Hãy kiểm tra cửa sổ cmd hoặc cập nhật lên local_voice_server_v1_5.py."}
                 </div>
               )}
             </div>
@@ -950,7 +1371,7 @@ export function TtsWorkspace({
               <Volume2 className="w-6 h-6 text-[#5B6373] mx-auto mb-3" />
               <p className="text-sm font-medium text-[#C8CDD6]">Chưa có bản thu nào trong phiên này</p>
               <p className="text-xs text-[#788191] mt-1 max-w-md mx-auto">
-                Chọn hồ sơ giọng đọc (Local AI Offline, Gemini hoặc ElevenLabs), điều chỉnh thông số bên phải rồi nhấn “Tạo Âm Thanh”.
+                Chọn hồ sơ giọng đọc (Local AI Offline, Gemini hoặc ElevenLabs), dán kịch bản 2–10 phút rồi nhấn “Tạo Âm Thanh”.
               </p>
             </div>
           )}
@@ -966,7 +1387,7 @@ export function TtsWorkspace({
                   return (
                     <div
                       key={item.id}
-                      className={`flex items-center justify-between gap-4 py-3 px-2 rounded-lg transition-colors ${
+                      className={`flex items-center justify-between gap-3 py-3 px-2 rounded-lg transition-colors ${
                         isActive ? "bg-white/[0.04]" : "hover:bg-white/[0.02]"
                       }`}
                     >
@@ -1006,15 +1427,28 @@ export function TtsWorkspace({
                         </div>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadHistoryItem(item)}
-                        title={`Tải xuống (.${item.format || "mp3"})`}
-                        aria-label={`Tải xuống bản thu ${item.voiceName}`}
-                        className="p-2 rounded-lg text-[#949CA9] hover:text-amber-400 hover:bg-white/[0.05] transition-colors shrink-0 cursor-pointer"
-                      >
-                        <Download className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {item.subtitles && item.subtitles.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => downloadSrtFile(item.voiceName, item.createdAt, item.subtitles!)}
+                            title="Tải phụ đề (.srt)"
+                            aria-label={`Tải phụ đề SRT ${item.voiceName}`}
+                            className="p-2 rounded-lg text-[#949CA9] hover:text-amber-400 hover:bg-white/[0.05] transition-colors cursor-pointer"
+                          >
+                            <FileText className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadHistoryItem(item)}
+                          title={`Tải xuống (.${item.format || "mp3"})`}
+                          aria-label={`Tải xuống bản thu ${item.voiceName}`}
+                          className="p-2 rounded-lg text-[#949CA9] hover:text-amber-400 hover:bg-white/[0.05] transition-colors cursor-pointer"
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -1202,26 +1636,41 @@ export function TtsWorkspace({
           </div>
 
           {isLocalProfile && (
-            <div className="rounded-lg bg-[#0B0D11] border border-white/[0.08] p-3 flex flex-col gap-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[#D4D8E0]">
-                  <Cpu className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Máy chủ Local GPU</span>
+            <>
+              <label className="flex items-start gap-2.5 rounded-lg bg-[#0B0D11] border border-white/[0.08] p-3 text-xs text-[#C8CDD6] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoCleanSymbols}
+                  onChange={(e) => setAutoCleanSymbols(e.target.checked)}
+                  className="mt-0.5 accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer shrink-0"
+                />
+                <span className="leading-snug text-[11px]">
+                  <strong className="text-[#F1F3F5] font-medium">Tự động chuyển ký hiệu kỹ thuật:</strong>{" "}
+                  Đổi <span className="font-mono text-[#949CA9]">24fps, 80/20, 16:9, .srt</span> sang chữ Việt khi đọc Offline (vẫn giữ nguyên chữ gốc trong phụ đề .SRT).
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab("settings")}
-                  className="text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
-                >
-                  Cấu hình
-                </button>
+              </label>
+
+              <div className="rounded-lg bg-[#0B0D11] border border-white/[0.08] p-3 flex flex-col gap-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#D4D8E0]">
+                    <Cpu className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Máy chủ Local</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab("settings")}
+                    className="text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
+                  >
+                    Cấu hình
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#858E9E] leading-relaxed">
+                  {localConnection.status === "connected"
+                    ? `Đã kết nối (${localConnection.device || "Local"}) · Tự động chia đoạn ${isLocalCpu ? "≤135" : "≤230"} ký tự để đọc video 2–10 phút không bị timeout.`
+                    : "Chưa kết nối máy chủ Local. Mở tab Cài Đặt API để tải và chạy bộ cài offline."}
+                </p>
               </div>
-              <p className="text-[11px] text-[#858E9E] leading-relaxed">
-                {localConnection.status === "connected"
-                  ? `Đã kết nối (${localConnection.device || "Local"}) · Chạy hoàn toàn trên máy tính của bạn.`
-                  : "Chưa kết nối máy chủ Local. Mở tab Cài Đặt API để tải và chạy bộ cài offline."}
-              </p>
-            </div>
+            </>
           )}
         </div>
 
@@ -1239,25 +1688,31 @@ export function TtsWorkspace({
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>
-                  {isLocalProfile
-                    ? `Đang tạo trên máy Local (${formatDuration(elapsedSec)})...`
+                  {batchProgress && batchProgress.totalChunks > 1
+                    ? `Đang ghép đoạn ${batchProgress.currentChunk}/${batchProgress.totalChunks} (${formatDuration(elapsedSec)})`
                     : `Đang tạo âm thanh (${formatDuration(elapsedSec)})...`}
                 </span>
               </>
             ) : (
               <>
                 <Volume2 className="w-4 h-4" />
-                <span>Tạo Âm Thanh</span>
+                <span>
+                  {plannedChunks.length > 1
+                    ? `Tạo Âm Thanh (${plannedChunks.length} đoạn → 1 WAV)`
+                    : "Tạo Âm Thanh"}
+                </span>
               </>
             )}
           </button>
 
           <p className="text-[11px] text-[#788191] text-center font-mono">
             {isLocalProfile
-              ? `${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} · Offline GPU · WAV`
+              ? `${localConfig.model === "f5_tts" ? "F5-TTS" : "XTTS-v2"} · Offline · WAV + SRT`
               : isGeminiProfile
-                ? "gemini-3.8-flash-lite-tts · Dùng ngay · WAV"
-                : "eleven_multilingual_v2 · MP3"}
+                ? "gemini-3.8-flash-lite-tts · Nhanh cho video dài · WAV + SRT"
+                : plannedChunks.length > 1
+                  ? "eleven_multilingual_v2 · Ghép WAV + SRT"
+                  : "eleven_multilingual_v2 · MP3"}
           </p>
         </div>
       </aside>

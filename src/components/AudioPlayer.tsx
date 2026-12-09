@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Pause, Play, RotateCcw, RotateCw, Volume2 } from "lucide-react";
+import { Download, FileText, Pause, Play, RotateCcw, RotateCw, Volume2 } from "lucide-react";
 import { RecordingItem } from "../types";
 import { buildDownloadFilename, formatDuration, formatTimestamp } from "../lib/storage";
+import { downloadSrtFile } from "../lib/audioStitcher";
 
 interface AudioPlayerProps {
   recording: RecordingItem;
@@ -88,19 +89,37 @@ export function AudioPlayer({ recording, autoPlayKey }: AudioPlayerProps) {
             <span>{formatTimestamp(recording.createdAt)}</span>
             <span aria-hidden="true">·</span>
             <span>{recording.charCount.toLocaleString("vi-VN")} ký tự</span>
+            {recording.chunkCount && recording.chunkCount > 1 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Ghép {recording.chunkCount} đoạn</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>Tốc độ {recording.settings.speed.toFixed(2)}x</span>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleDownload}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-[#F1F3F5] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
-        >
-          <Download className="w-3.5 h-3.5 text-amber-400" />
-          <span>Tải xuống (.{format})</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {recording.subtitles && recording.subtitles.length > 0 && (
+            <button
+              type="button"
+              onClick={() => downloadSrtFile(recording.voiceName, recording.createdAt, recording.subtitles!)}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#D4D8E0] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.1] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+            >
+              <FileText className="w-3.5 h-3.5 text-amber-400" />
+              <span>Phụ đề (.srt)</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleDownload}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-[#F1F3F5] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" />
+            <span>Tải xuống (.{format})</span>
+          </button>
+        </div>
       </div>
 
       <div className="pt-4 flex flex-col gap-3">

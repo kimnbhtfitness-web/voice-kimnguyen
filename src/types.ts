@@ -21,6 +21,13 @@ export interface VoiceSettings {
   speed: number;
 }
 
+export interface SubtitleCue {
+  index: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
 export interface RecordingItem {
   id: string;
   audioUrl: string;
@@ -32,6 +39,8 @@ export interface RecordingItem {
   charCount: number;
   format?: "mp3" | "wav";
   engine?: TtsEngine;
+  chunkCount?: number;
+  subtitles?: SubtitleCue[];
 }
 
 export interface ElevenLabsConnection {

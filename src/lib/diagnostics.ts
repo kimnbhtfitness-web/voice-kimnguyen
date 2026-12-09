@@ -474,20 +474,27 @@ export async function runSystemSelfCheck(params: {
     const ct = res.headers.get("content-type") || "";
     if (res.ok && ct.includes("application/json")) {
       const data = await res.json();
+      const isVercelBackend = data?.server === "vercel";
       if (data?.geminiConfigured) {
         items.push({
           id: "backend",
           label: "Máy chủ Backend & Gemini API",
           status: "ok",
-          summary: "Đang hoạt động và đã gắn sẵn khóa Gemini API.",
+          summary: isVercelBackend
+            ? "Đang hoạt động trên Vercel Serverless và đã gắn sẵn khóa Gemini API."
+            : "Đang hoạt động và đã gắn sẵn khóa Gemini API.",
         });
       } else {
         items.push({
           id: "backend",
           label: "Máy chủ Backend & Gemini API",
           status: "warning",
-          summary: "Máy chủ backend hoạt động nhưng chưa có biến GEMINI_API_KEY.",
-          fixHint: "Kiểm tra Settings → Secrets để gắn khóa Gemini API.",
+          summary: isVercelBackend
+            ? "Backend Vercel đã hoạt động nhưng chưa gắn biến GEMINI_API_KEY."
+            : "Máy chủ backend hoạt động nhưng chưa có biến GEMINI_API_KEY.",
+          fixHint: isVercelBackend
+            ? "Mở dự án trên Vercel → Settings → Environment Variables → thêm GEMINI_API_KEY (lấy tại aistudio.google.com/apikey) rồi bấm Redeploy."
+            : "Kiểm tra Settings → Secrets để gắn khóa Gemini API.",
         });
       }
     } else {

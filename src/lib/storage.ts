@@ -216,7 +216,7 @@ export function formatTimestamp(ts: number): string {
 export function buildDownloadFilename(
   voiceName: string,
   createdAt: number,
-  format: "mp3" | "wav" = "mp3"
+  format: "mp3" | "wav" | "srt" = "mp3"
 ): string {
   const slug = voiceName
     .normalize("NFD")
