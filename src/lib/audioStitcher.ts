@@ -166,7 +166,9 @@ export function splitScriptIntoChunks(text: string, maxChars: number): ScriptChu
     }
 
     paragraphChunks.forEach((chunkText, idx) => {
-      const ensured = /[.!?…]$/.test(chunkText) ? chunkText : `${chunkText}.`;
+      const cleanedEnd = chunkText.replace(/[,;:\s]+$/, "").trim();
+      const baseText = cleanedEnd || chunkText;
+      const ensured = /[.!?…]$/.test(baseText) ? baseText : `${baseText}.`;
       chunks.push({
         index: chunks.length,
         text: ensured,

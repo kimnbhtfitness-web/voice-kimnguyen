@@ -16,13 +16,13 @@ transformers>=4.43.0
 `;
 
 export const LOCAL_VOICE_SERVER_PY = `"""
-Voice Studio Ca Nhan — Local Offline AI Voice Cloning & Training Server (v1.5)
-Tinh nang moi v1.5:
-  - Huan luyen ho so giong da mau (POST /train-voice): nhan nhieu doan thu (3-8 doan),
-    loc nhieu + cat khoang lang + chuan hoa am luong bang FFmpeg, trich xuat dac trung da ngu dieu
-    va luu vinh vien tep giong da huan luyen (.pt) trong thu muc trained_voices/
-  - Tang manh do giong giong that nho tong hop conditioning latents tu nhieu mau + sound_norm_refs=True
-  - Ho tro chay tren luong rieng, theo doi tien do thoi gian thuc (GET /status), chong treo vo han
+Voice Studio Ca Nhan — Local Offline AI Voice Cloning & Training Server (v1.5.2)
+Tinh nang moi:
+  - Tu dong nap san (warm-up) mo hinh XTTS-v2 & bo nho dem giong (.pt) ngay khi khoi dong server
+  - Tang toc manh tren CPU: bat buoc KV-Cache, torch.inference_mode(), num_beams=1, chia doan <=90 ky tu
+  - Huan luyen ho so giong da mau (POST /train-voice) va luu cache speaker latents (.pt) trong trained_voices/
+  - Day du header CORS & Private Network Access (Access-Control-Allow-Private-Network: true, Access-Control-Allow-Origin: *)
+  - Bao loi tuc thi qua GET /status de giao dien dung ngay khi co su co
 
 Cach chay nhanh:
   1. Cai Python 3.10 hoac 3.11 + FFmpeg
@@ -32,6 +32,7 @@ Cach chay nhanh:
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import inspect
 import os
@@ -50,6 +51,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 # Va loi libtorchcodec cua torchaudio tren Windows: doc truc tiep WAV bang soundfile
@@ -68,14 +70,30 @@ try:
 except Exception:
     pass
 
-app = FastAPI(title="Voice Studio Local AI Server", version="1.5.0")
-
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "*",
     "Access-Control-Allow-Private-Network": "true",
+    "Access-Control-Expose-Headers": "*",
 }
+
+
+def _apply_cors_headers(response: Response) -> Response:
+    for k, v in CORS_HEADERS.items():
+        response.headers[k] = v
+    return response
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Khoi dong warm-up mo hinh XTTS-v2 & nap cache .pt tren luong nen de cong 8765 phan hoi ngay
+    t = threading.Thread(target=_warmup_on_startup, name="xtts-warmup", daemon=True)
+    t.start()
+    yield
+
+
+app = FastAPI(title="Voice Studio Local AI Server", version="1.5.2", lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -91,9 +109,7 @@ async def universal_cors_and_pna_middleware(request: Request, call_next):
             content={"detail": f"Loi noi bo tren may chu Local: {exc}"},
             headers=CORS_HEADERS,
         )
-    for k, v in CORS_HEADERS.items():
-        response.headers[k] = v
-    return response
+    return _apply_cors_headers(response)
 
 
 @app.exception_handler(HTTPException)
@@ -105,7 +121,30 @@ async def http_exception_with_cors(_request: Request, exc: HTTPException):
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_exception_with_cors(_request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"detail": f"Du lieu gui len may chu Local khong hop le: {exc}"},
+        headers=CORS_HEADERS,
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_with_cors(_request: Request, exc: Exception):
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Loi khong mong muon tren may chu Local: {exc}"},
+        headers=CORS_HEADERS,
+    )
+
+
 DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+if DEVICE == "cpu":
+    # Giu so luong CPU o muc toi uu cho PyTorch (tranh qua it luong gay cham)
+    if torch.get_num_threads() < 2:
+        torch.set_num_threads(max(2, min(os.cpu_count() or 4, 4)))
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_CACHE_DIR = BASE_DIR / "models_cache"
 TRAINED_VOICES_DIR = BASE_DIR / "trained_voices"
@@ -115,6 +154,8 @@ _vixtts_bundle = None
 _f5_model = None
 _speaker_cache = {}
 _synth_lock = threading.Lock()
+_warmup_in_progress = False
+_warmup_error = None
 
 _job_state = {
     "busy": False,
@@ -156,13 +197,13 @@ def detect_available_models():
     return available
 
 
-def split_vietnamese_chunks(text: str, max_chars: int = 180):
+def split_vietnamese_chunks(text: str, max_chars: int = 90):
     cleaned = re.sub(r"\\s+", " ", text).strip()
     if not cleaned:
         return []
 
     def _ensure_punct(s: str) -> str:
-        s = s.strip()
+        s = re.sub(r"[,;:\\s]+$", "", s.strip()).strip()
         if s and not re.search(r"[.!?…]$", s):
             return s + "."
         return s
@@ -177,18 +218,36 @@ def split_vietnamese_chunks(text: str, max_chars: int = 180):
         sent = sent.strip()
         if not sent:
             continue
-        if len(current) + len(sent) + 1 <= max_chars:
+        if len(current) + len(sent) + (1 if current else 0) <= max_chars:
             current = f"{current} {sent}".strip()
         else:
             if current:
                 chunks.append(_ensure_punct(current))
+                current = ""
             if len(sent) <= max_chars:
                 current = sent
             else:
                 parts = re.split(r"(?<=[,;:])\\s+", sent)
                 sub = ""
                 for p in parts:
-                    if len(sub) + len(p) + 1 <= max_chars:
+                    p = p.strip()
+                    if not p:
+                        continue
+                    if len(p) > max_chars:
+                        if sub:
+                            chunks.append(_ensure_punct(sub))
+                            sub = ""
+                        words = p.split()
+                        wbuf = ""
+                        for w in words:
+                            if wbuf and len(wbuf) + len(w) + 1 > max_chars:
+                                chunks.append(_ensure_punct(wbuf))
+                                wbuf = w
+                            else:
+                                wbuf = f"{wbuf} {w}".strip()
+                        if wbuf:
+                            sub = wbuf
+                    elif len(sub) + len(p) + (1 if sub else 0) <= max_chars:
                         sub = f"{sub} {p}".strip()
                     else:
                         if sub:
@@ -315,9 +374,12 @@ def _patch_gpt_inference_compat(model):
 
     gpt_inf.kv_cache = True
     gpt_inf._vs_step_count = 0
-    gpt_inf._vs_max_tokens = 300
+    gpt_inf._vs_max_tokens = 220
     if getattr(gpt_inf, "config", None) is not None:
         gpt_inf.config.use_cache = True
+    if getattr(gpt_inf, "generation_config", None) is not None:
+        gpt_inf.generation_config.use_cache = True
+        gpt_inf.generation_config.num_beams = 1
     if getattr(gpt_inf, "transformer", None) is not None and getattr(gpt_inf.transformer, "config", None) is not None:
         gpt_inf.transformer.config.use_cache = True
 
@@ -381,14 +443,23 @@ def _patch_gpt_inference_compat(model):
         assert labels is None
 
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-        if use_cache is None:
-            use_cache = bool(getattr(self, "kv_cache", True))
+        use_cache = True
 
         prefix_len = int(cached_prefix.shape[1])
         past_len = _get_past_len(past_key_values)
 
+        # Luon dem so buoc sinh token (khong bao gio reset khi past_len == 0)
+        self._vs_step_count = int(getattr(self, "_vs_step_count", 0)) + 1
+        step_now = self._vs_step_count
+        max_toks = int(getattr(self, "_vs_max_tokens", 220))
+        _job_state["tokensGenerated"] = step_now
+        _job_state["maxTokens"] = max_toks
+        if step_now == 1 or step_now % 8 == 0:
+            kv_tag = "KV=ON" if past_len > 0 else ("INIT" if step_now == 1 else "KV=OFF")
+            print(f"[viXTTS] Dang sinh am thanh: {step_now}/{max_toks} token ({DEVICE.upper()}, {kv_tag})...")
+            _job_state["message"] = f"Dang sinh am thanh: {step_now}/{max_toks} token ({DEVICE.upper()}, {kv_tag})"
+
         if past_len == 0:
-            self._vs_step_count = 0
             if input_ids.shape[1] > prefix_len:
                 gen_inputs = input_ids[:, prefix_len:]
             else:
@@ -413,15 +484,6 @@ def _patch_gpt_inference_compat(model):
                 attention_mask = torch.cat([prefix_mask, attention_mask], dim=1)
                 position_ids = None
         else:
-            self._vs_step_count = int(getattr(self, "_vs_step_count", 0)) + 1
-            step_now = self._vs_step_count
-            max_toks = int(getattr(self, "_vs_max_tokens", 300))
-            _job_state["tokensGenerated"] = step_now
-            _job_state["maxTokens"] = max_toks
-            if step_now == 1 or step_now % 15 == 0:
-                print(f"[viXTTS] Dang sinh am thanh: {step_now}/{max_toks} token...")
-                _job_state["message"] = f"Dang sinh am thanh: {step_now}/{max_toks} token ({DEVICE.upper()})"
-
             emb = self.embeddings(input_ids)
             pos_idx = max(0, past_len - prefix_len)
             emb = emb + self.pos_embedding.get_fixed_embedding(pos_idx, input_ids.device)
@@ -446,10 +508,10 @@ def _patch_gpt_inference_compat(model):
             "head_mask": head_mask,
             "encoder_hidden_states": encoder_hidden_states,
             "encoder_attention_mask": encoder_attention_mask,
-            "use_cache": use_cache,
+            "use_cache": True,
             "output_attentions": output_attentions,
             "output_hidden_states": output_hidden_states,
-            "return_dict": return_dict,
+            "return_dict": True,
         }
         if not tf_accepts_kwargs:
             tf_kwargs = {k: v for k, v in tf_kwargs.items() if k in tf_param_names}
@@ -458,23 +520,26 @@ def _patch_gpt_inference_compat(model):
         hidden_states = transformer_outputs[0]
         lm_logits = self.lm_head(hidden_states)
 
-        max_toks = int(getattr(self, "_vs_max_tokens", 300))
         if (
             stop_audio_token is not None
-            and int(getattr(self, "_vs_step_count", 0)) >= max_toks
+            and step_now >= max_toks
             and stop_audio_token < lm_logits.shape[-1]
         ):
             lm_logits = lm_logits.clone()
             lm_logits[:, -1, :] = -1e4
             lm_logits[:, -1, int(stop_audio_token)] = 1e4
 
+        next_pkv = getattr(transformer_outputs, "past_key_values", None)
+        if next_pkv is None and isinstance(transformer_outputs, (tuple, list)) and len(transformer_outputs) > 1:
+            next_pkv = transformer_outputs[1]
+
         if not return_dict:
-            return (lm_logits,) + transformer_outputs[1:]
+            return (lm_logits, next_pkv)
 
         out_kwargs = {
             "loss": None,
             "logits": lm_logits,
-            "past_key_values": getattr(transformer_outputs, "past_key_values", None),
+            "past_key_values": next_pkv,
             "hidden_states": getattr(transformer_outputs, "hidden_states", None),
             "attentions": getattr(transformer_outputs, "attentions", None),
             "cross_attentions": getattr(transformer_outputs, "cross_attentions", None),
@@ -484,7 +549,7 @@ def _patch_gpt_inference_compat(model):
 
     gpt_inf.prepare_inputs_for_generation = types.MethodType(_safe_prepare_inputs_for_generation, gpt_inf)
     gpt_inf.forward = types.MethodType(_safe_forward, gpt_inf)
-    print("[viXTTS] Da kich hoat ban va GPT2InferenceModel v1.5 (da mau + chong treo + theo doi token).")
+    print("[viXTTS] Da kich hoat ban va GPT2InferenceModel v1.6 (KV-Cache + theo doi token + chong treo CPU).")
 
 
 def get_vixtts():
@@ -604,13 +669,14 @@ def _extract_and_save_voice_profile(
         "extracting_voice",
         f"Dang huan luyen dac trung giong tu {len(wav_paths)} mau am thanh...",
     )
-    gpt_cond_latent, speaker_embedding = vixtts.get_conditioning_latents(
-        audio_path=[str(p) for p in wav_paths],
-        gpt_cond_len=30,
-        gpt_cond_chunk_len=6,
-        max_ref_length=60,
-        sound_norm_refs=True,
-    )
+    with torch.inference_mode():
+        gpt_cond_latent, speaker_embedding = vixtts.get_conditioning_latents(
+            audio_path=[str(p) for p in wav_paths],
+            gpt_cond_len=30,
+            gpt_cond_chunk_len=6,
+            max_ref_length=60,
+            sound_norm_refs=True,
+        )
     safe_id = _safe_voice_id(trained_voice_id)
     if safe_id:
         out_pt = TRAINED_VOICES_DIR / f"{safe_id}.pt"
@@ -640,6 +706,61 @@ def _load_saved_voice_profile(trained_voice_id: str):
     except Exception as exc:
         print(f"[TrainVoice] Khong doc duoc tep {pt_path}: {exc}")
         return None
+
+
+def _preload_cached_voice_profiles() -> int:
+    """Nap truoc toan bo tep speaker latents (.pt) trong trained_voices/ vao RAM cache."""
+    loaded_count = 0
+    for pt_path in sorted(TRAINED_VOICES_DIR.glob("*.pt")):
+        voice_id = pt_path.stem
+        cache_key = f"trained:{voice_id}"
+        if cache_key in _speaker_cache:
+            loaded_count += 1
+            continue
+        pair = _load_saved_voice_profile(voice_id)
+        if pair is not None:
+            _speaker_cache[cache_key] = pair
+            loaded_count += 1
+    if loaded_count > 0:
+        print(f"[Warmup] Da nap san {loaded_count} ho so giong (.pt) vao RAM cache.")
+    return loaded_count
+
+
+def _warmup_on_startup():
+    """Nap san (warm-up) mo hinh XTTS-v2 va speaker latents .pt ngay khi mo server."""
+    global _warmup_in_progress, _warmup_error
+    if os.environ.get("VOICE_STUDIO_SKIP_WARMUP", "0") == "1":
+        print("[Warmup] Bo qua warm-up theo bien VOICE_STUDIO_SKIP_WARMUP=1.")
+        return
+
+    _warmup_in_progress = True
+    _warmup_error = None
+    t0 = time.time()
+    with _synth_lock:
+        try:
+            _job_state.update(
+                {
+                    "busy": True,
+                    "stage": "loading_model",
+                    "message": "Dang nap san mo hinh XTTS-v2 vao RAM (warm-up)...",
+                    "startedAt": t0,
+                    "lastError": None,
+                }
+            )
+            print(f"[Warmup] Bat dau nap san mo hinh viXTTS tren {DEVICE.upper()}...")
+            get_vixtts()
+            cached_n = _preload_cached_voice_profiles()
+            elapsed = round(time.time() - t0, 1)
+            msg = f"San sang: XTTS-v2 va {cached_n} ho so .pt da nap san trong RAM ({elapsed}s)."
+            print(f"[Warmup] {msg}")
+            _set_job("idle", msg)
+        except Exception as exc:
+            _warmup_error = str(exc)
+            print(f"[Warmup] Canh bao: khong the nap san viXTTS luc khoi dong ({exc}). Se thu lai khi co yeu cau TTS.")
+            _set_job("idle", "San sang nhan yeu cau (chua nap san mo hinh).")
+        finally:
+            _job_state["busy"] = False
+            _warmup_in_progress = False
 
 
 def _run_train_voice_sync(
@@ -806,13 +927,13 @@ def _run_synthesis_sync(
                                 _speaker_cache[f"trained:{safe_id}"] = cond_pair
 
                     gpt_cond_latent, speaker_embedding = cond_pair
-                    chunks = split_vietnamese_chunks(clean_text, max_chars=160 if DEVICE == "cpu" else 220)
+                    chunks = split_vietnamese_chunks(clean_text, max_chars=90 if DEVICE == "cpu" else 220)
                     wav_segments = []
                     pause_samples = np.zeros(int(24000 * 0.18), dtype=np.float32)
                     gpt_inf = getattr(getattr(vixtts, "gpt", None), "gpt_inference", None)
 
                     for idx, chunk in enumerate(chunks):
-                        dynamic_max = max(90, min(380, int(len(chunk) * 4.5 + 40)))
+                        dynamic_max = max(65, min(200, int(len(chunk) * 1.9 + 50)))
                         if gpt_inf is not None:
                             gpt_inf._vs_max_tokens = dynamic_max
                             gpt_inf._vs_step_count = 0
@@ -826,17 +947,19 @@ def _run_synthesis_sync(
                         )
                         print(f"[viXTTS] Dang doc doan {idx + 1}/{len(chunks)} (toi da {dynamic_max} token): {chunk}")
                         t_chunk = time.time()
-                        out = vixtts.inference(
-                            text=chunk,
-                            language=language or "vi",
-                            gpt_cond_latent=gpt_cond_latent,
-                            speaker_embedding=speaker_embedding,
-                            speed=clamped_speed,
-                            temperature=0.25,
-                            repetition_penalty=5.0,
-                            top_k=30,
-                            top_p=0.82,
-                        )
+                        with torch.inference_mode():
+                            out = vixtts.inference(
+                                text=chunk,
+                                language=language or "vi",
+                                gpt_cond_latent=gpt_cond_latent,
+                                speaker_embedding=speaker_embedding,
+                                speed=clamped_speed,
+                                temperature=0.25,
+                                repetition_penalty=5.0,
+                                top_k=30,
+                                top_p=0.82,
+                                num_beams=1,
+                            )
                         seg = np.asarray(out["wav"], dtype=np.float32)
                         if seg.size == 0 or not np.isfinite(seg).all():
                             raise RuntimeError("Mo hinh tra ve du lieu am thanh rong hoac khong hop le.")
@@ -878,31 +1001,43 @@ def health():
     models = detect_available_models()
     gpu_name = torch.cuda.get_device_name(0) if DEVICE == "cuda" else DEVICE.upper()
     trained_ids = [p.stem for p in TRAINED_VOICES_DIR.glob("*.pt")]
-    return {
-        "ok": True,
-        "version": "1.5.0",
-        "device": gpu_name,
-        "ffmpegAvailable": bool(shutil.which("ffmpeg")),
-        "models": models,
-        "trainedVoices": trained_ids,
-        "busy": bool(_job_state["busy"]),
-    }
+    return JSONResponse(
+        content={
+            "ok": True,
+            "version": "1.5.2",
+            "device": gpu_name,
+            "ffmpegAvailable": bool(shutil.which("ffmpeg")),
+            "models": models,
+            "trainedVoices": trained_ids,
+            "modelLoaded": _vixtts_bundle is not None,
+            "warmingUp": bool(_warmup_in_progress),
+            "cachedSpeakers": len(_speaker_cache),
+            "busy": bool(_job_state["busy"]),
+        },
+        headers=CORS_HEADERS,
+    )
 
 
 @app.get("/status")
 def status():
     elapsed = round(time.time() - _job_state["startedAt"], 1) if _job_state["busy"] and _job_state["startedAt"] else 0.0
-    return {
-        "busy": bool(_job_state["busy"]),
-        "stage": _job_state["stage"],
-        "message": _job_state["message"],
-        "chunkIndex": _job_state["chunkIndex"],
-        "chunkTotal": _job_state["chunkTotal"],
-        "tokensGenerated": _job_state["tokensGenerated"],
-        "maxTokens": _job_state["maxTokens"],
-        "elapsedSec": elapsed,
-        "lastError": _job_state["lastError"],
-    }
+    return JSONResponse(
+        content={
+            "busy": bool(_job_state["busy"]),
+            "stage": _job_state["stage"],
+            "message": _job_state["message"],
+            "chunkIndex": _job_state["chunkIndex"],
+            "chunkTotal": _job_state["chunkTotal"],
+            "tokensGenerated": _job_state["tokensGenerated"],
+            "maxTokens": _job_state["maxTokens"],
+            "elapsedSec": elapsed,
+            "startedAt": _job_state["startedAt"],
+            "modelLoaded": _vixtts_bundle is not None,
+            "warmingUp": bool(_warmup_in_progress),
+            "lastError": _job_state["lastError"],
+        },
+        headers=CORS_HEADERS,
+    )
 
 
 @app.post("/train-voice")
@@ -944,6 +1079,13 @@ async def synthesize_local(
             if data:
                 samples_payload.append((data, f.filename or "sample.webm"))
 
+    # Xoa trang thai loi cu truoc khi dua tac vu moi vao hang doi (tranh polling bat nham loi cu)
+    if not _job_state["busy"]:
+        _job_state["lastError"] = None
+        _job_state["stage"] = "queued"
+        _job_state["message"] = "Dang tiep nhan yeu cau tao am thanh..."
+        _job_state["startedAt"] = time.time()
+
     clamped_speed = max(0.7, min(1.2, float(speed)))
     print(f"[TTS] Nhan yeu cau ({model}) cho {len(clean_text)} ky tu ({len(samples_payload)} mau)...")
 
@@ -964,7 +1106,7 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("VOICE_STUDIO_PORT", "8765"))
-    print(f"Voice Studio Local AI Server v1.5 dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
+    print(f"Voice Studio Local AI Server v1.5.2 (Warm-up + CPU Turbo + CORS/PNA) dang chay tai http://127.0.0.1:{port} (Thiet bi: {DEVICE})")
     uvicorn.run(app, host="127.0.0.1", port=port)
 `;
 

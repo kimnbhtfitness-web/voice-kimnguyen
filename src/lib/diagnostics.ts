@@ -48,6 +48,9 @@ export interface LocalJobStatus {
   tokensGenerated?: number;
   maxTokens?: number;
   elapsedSec?: number;
+  startedAt?: number;
+  modelLoaded?: boolean;
+  warmingUp?: boolean;
   lastError?: string | null;
 }
 
@@ -60,7 +63,7 @@ export interface SystemCheckItem {
   quickAction?: DiagnosticQuickAction;
 }
 
-export const LATEST_LOCAL_SERVER_VERSION = "1.5.0";
+export const LATEST_LOCAL_SERVER_VERSION = "1.5.2";
 
 function isVersionOutdated(version?: string): boolean {
   if (!version) return true;
@@ -301,7 +304,7 @@ export function classifyBackendApiError(params: {
 }
 
 export function classifyLocalTtsError(params: {
-  reason: "timeout" | "aborted" | "http_error" | "network_error" | "empty_audio";
+  reason: "timeout" | "aborted" | "http_error" | "network_error" | "empty_audio" | "server_error";
   detail?: string;
   httpStatus?: number;
   elapsedSec: number;
@@ -322,9 +325,9 @@ export function classifyLocalTtsError(params: {
       title: "Đã hủy quá trình tạo âm thanh trên máy Local",
       cause: `Bạn đã dừng tác vụ sau ${elapsedSec} giây${lastJobStatus?.message ? ` (đang ở bước: ${lastJobStatus.message})` : ""}.`,
       suggestions: [
-        isCpu && text.length > 150
-          ? "Máy đang chạy bằng CPU nên hãy chia nhỏ kịch bản (dưới 120 ký tự mỗi lần) để tạo nhanh hơn nhiều."
-          : "Nếu máy Local bị treo lâu ở cùng một bước, hãy cập nhật lên bản local_voice_server_v1_5.py có cơ chế chống treo và hiển thị tiến độ theo thời gian thực.",
+        isCpu && text.length > 90
+          ? "Máy đang chạy bằng CPU nên hãy chia nhỏ kịch bản (dưới 90 ký tự mỗi đoạn) để tạo nhanh hơn nhiều."
+          : "Nếu máy Local bị treo lâu ở cùng một bước, hãy cập nhật bản mới nhất local_voice_server_v1_5.py có nạp sẵn (warm-up) XTTS-v2, KV-Cache và hiển thị tiến độ theo thời gian thực.",
         missingEndingPunct
           ? "Câu của bạn chưa có dấu chấm (.) hoặc dấu hỏi (?) ở cuối — hãy thêm dấu câu để mô hình viXTTS biết điểm dừng đúng lúc."
           : "Bạn cũng có thể thử chuyển sang giọng [Gemini] (chỉ mất ~2 giây) khi cần tạo nhanh.",
@@ -342,7 +345,7 @@ export function classifyLocalTtsError(params: {
     const suggestions: string[] = [];
     if (outdated) {
       suggestions.push(
-        `Máy chủ Local của bạn đang chạy bản cũ (v${health?.version || "< 1.5"}). Hãy tải và chạy bản mới local_voice_server_v1_5.py — bản này tự động giới hạn số token chống treo vô hạn và tăng tốc CPU bằng bộ nhớ đệm giọng mẫu.`
+        `Máy chủ Local của bạn đang chạy bản cũ (v${health?.version || "< 1.5.2"}). Hãy tải lại file local_voice_server_v1_5.py mới nhất — đã tích hợp nạp sẵn (warm-up) XTTS-v2 khi khởi động, KV-Cache & cache .pt giúp CPU chạy nhanh hơn rõ rệt.`
       );
     }
     if (missingEndingPunct) {
@@ -352,10 +355,10 @@ export function classifyLocalTtsError(params: {
     }
     if (isCpu) {
       suggestions.push(
-        "Máy tính hiện đang chạy bằng CPU (không có card đồ họa NVIDIA CUDA). Hãy rút ngắn mỗi lần đọc xuống dưới 120–150 ký tự, và lưu ý lần đầu tiên chạy sau khi mở cmd sẽ mất thêm 25–40 giây để nạp mô hình 1.8GB vào RAM."
+        "Máy tính hiện đang chạy bằng CPU (không có card đồ họa NVIDIA CUDA). Hệ thống đã tự chia đoạn ≤90 ký tự và nới thời gian chờ lên 300 giây — hãy kiểm tra cửa sổ cmd xem mô hình 1.8GB đã nạp xong chưa."
       );
     }
-    suggestions.push("Kiểm tra cửa sổ đen (cmd) trên máy tính xem tiến độ `[viXTTS]` có đang tăng token hay đã báo lỗi đỏ.");
+    suggestions.push("Kiểm tra cửa sổ đen (cmd) trên máy tính xem tiến độ `[viXTTS]` có đang tăng token (KV=ON) hay đã báo lỗi đỏ.");
 
     return {
       severity: "error",
@@ -363,12 +366,12 @@ export function classifyLocalTtsError(params: {
       title: `Tạo âm thanh trên máy Local quá lâu (đã quá ${elapsedSec} giây)`,
       cause: lastJobStatus?.message
         ? `Máy chủ Local vẫn chưa trả về file WAV sau ${elapsedSec} giây. Bước cuối cùng ghi nhận: "${lastJobStatus.message}".`
-        : `Máy chủ Local không phản hồi kết quả sau ${elapsedSec} giây — nguyên nhân thường gặp nhất là chạy trên CPU với bản server cũ (chưa có giới hạn token chống treo) hoặc câu thiếu dấu kết thúc.`,
+        : `Máy chủ Local không phản hồi kết quả sau ${elapsedSec} giây — nguyên nhân thường gặp nhất là chạy trên CPU với bản server cũ (chưa bật warm-up/KV-Cache) hoặc câu thiếu dấu kết thúc.`,
       suggestions,
       quickActions: [
         { kind: "download_local_server", label: "Tải local_voice_server_v1_5.py", primary: true },
         ...(missingEndingPunct ? [{ kind: "add_punctuation" as const, label: "Thêm dấu chấm cuối câu" }] : []),
-        ...(text.length > 150 ? [{ kind: "shorten_script" as const, label: "Cắt thử 1 câu ngắn" }] : []),
+        ...(text.length > 90 ? [{ kind: "shorten_script" as const, label: "Cắt thử 1 câu ngắn" }] : []),
         { kind: "switch_gemini_voice", label: "Chuyển sang giọng Gemini TTS" },
       ],
       technicalDetail: `Timeout ${elapsedSec}s · Device: ${health?.device || "unknown"} · Server: v${health?.version || "unknown"} · Stage: ${lastJobStatus?.stage || "no_status_endpoint"}`,
@@ -380,7 +383,7 @@ export function classifyLocalTtsError(params: {
       severity: "error",
       code: "TRANSFORMERS_CACHE_MISMATCH",
       title: "Lỗi xung đột phiên bản coqui-tts và transformers trên máy Local",
-      cause: "Bản máy chủ Local đang chạy chưa có bản vá tương thích `past_key_values` cho `coqui-tts` mới.",
+      cause: detail || "Bản máy chủ Local đang chạy chưa có bản vá tương thích `past_key_values` cho `coqui-tts` mới.",
       suggestions: [
         "Tải bản mới nhất local_voice_server_v1_5.py (đã tích hợp sẵn bản vá tương thích mọi phiên bản transformers).",
         "Tắt cửa sổ cmd cũ và chạy lại lệnh: python local_voice_server_v1_5.py.",
@@ -398,9 +401,9 @@ export function classifyLocalTtsError(params: {
       severity: "error",
       code: "AUDIO_DECODE_OR_FFMPEG",
       title: "Máy Local không giải mã được tệp giọng mẫu",
-      cause: "Thiếu FFmpeg trong PATH của Windows hoặc đang chạy bản server cũ chưa vá lỗi `libtorchcodec`.",
+      cause: detail || "Thiếu FFmpeg trong PATH của Windows hoặc đang chạy bản server cũ chưa vá lỗi `libtorchcodec`.",
       suggestions: [
-        "Tải và chạy bản mới local_voice_server_v1_5.py (tự động đọc WAV bằng soundfile không cần libtorchcodec).",
+        "Tải và chạy bản mới nhất local_voice_server_v1_5.py (tự động đọc WAV bằng soundfile không cần libtorchcodec).",
         "Nếu mẫu giọng là .mp3/.webm, đảm bảo lệnh `ffmpeg -version` chạy được trong cmd (nếu chưa, hãy tải lên tệp mẫu dạng .wav ở tab Quản Lý Hồ Sơ Giọng).",
       ],
       quickActions: [
@@ -411,7 +414,7 @@ export function classifyLocalTtsError(params: {
     };
   }
 
-  if (reason === "network_error" || (health && !health.reachable)) {
+  if (reason === "network_error" || (reason !== "server_error" && health && !health.reachable)) {
     return {
       severity: "error",
       code: "LOCAL_SERVER_UNREACHABLE",
@@ -434,15 +437,22 @@ export function classifyLocalTtsError(params: {
 
   return {
     severity: "error",
-    code: reason === "empty_audio" ? "LOCAL_EMPTY_AUDIO" : "LOCAL_SYNTHESIS_ERROR",
+    code:
+      reason === "empty_audio"
+        ? "LOCAL_EMPTY_AUDIO"
+        : reason === "server_error"
+          ? "LOCAL_SERVER_REPORTED_ERROR"
+          : "LOCAL_SYNTHESIS_ERROR",
     title:
       reason === "empty_audio"
         ? "Máy chủ Local không xuất ra dữ liệu âm thanh hợp lệ"
-        : "Máy chủ Local gặp lỗi khi tổng hợp giọng nói",
+        : reason === "server_error"
+          ? "Máy chủ Local báo lỗi (đã dừng ngay lập tức)"
+          : "Máy chủ Local gặp lỗi khi tổng hợp giọng nói",
     cause: detail || `Máy chủ Local trả về lỗi${httpStatus ? ` (HTTP ${httpStatus})` : ""} trong quá trình tạo file WAV.`,
     suggestions: [
       ...(outdated
-        ? [`Nâng cấp lên bản local_voice_server_v1_5.py (hiện tại là v${health?.version || "cũ"}).`]
+        ? [`Cập nhật bản mới nhất local_voice_server_v1_5.py (hiện tại là v${health?.version || "cũ"}).`]
         : []),
       "Kiểm tra mẫu giọng đầu vào: nên rõ tiếng, dài từ 8–20 giây, ít tạp âm nền.",
       "Thử kiểm tra với 1 câu tiếng Việt ngắn có dấu chấm cuối câu, ví dụ: 'Xin chào, hôm nay bạn thấy thế nào?'.",
@@ -527,16 +537,16 @@ export async function runSystemSelfCheck(params: {
       status: selectedProfile?.engine === "local" ? "error" : "warning",
       summary: `Chưa kết nối được tới ${localUrl} (${localHealth.error || "chưa khởi chạy"}).`,
       fixHint: "Mở cmd trong thư mục chứa file server và chạy: python local_voice_server_v1_5.py.",
-      quickAction: { kind: "download_local_server", label: "Tải v1.5", primary: true },
+      quickAction: { kind: "download_local_server", label: "Tải v1.5 mới", primary: true },
     });
   } else if (isVersionOutdated(localHealth.version)) {
     items.push({
       id: "local_server",
       label: "Máy chủ Local AI (Offline)",
       status: "warning",
-      summary: `Đã kết nối (${localHealth.device || "CPU"}) nhưng đang chạy bản cũ v${localHealth.version || "< 1.5"}.`,
-      fixHint: "Nâng cấp lên local_voice_server_v1_5.py để tránh treo vô hạn khi tạo âm thanh, tăng tốc CPU và xem tiến độ trực tiếp.",
-      quickAction: { kind: "download_local_server", label: "Tải v1.5 ngay", primary: true },
+      summary: `Đã kết nối (${localHealth.device || "CPU"}) nhưng đang chạy bản cũ v${localHealth.version || "< 1.5.2"}.`,
+      fixHint: "Tải lại bản mới nhất local_voice_server_v1_5.py để bật nạp sẵn (warm-up) XTTS-v2, cache .pt và tăng tốc CPU.",
+      quickAction: { kind: "download_local_server", label: "Tải v1.5 mới ngay", primary: true },
     });
   } else {
     const isCpu = (localHealth.device || "CPU").toUpperCase() === "CPU";
@@ -549,7 +559,7 @@ export async function runSystemSelfCheck(params: {
       fixHint: ffmpegWarn
         ? "Chưa phát hiện FFmpeg trong PATH — chỉ đọc được mẫu giọng định dạng .wav."
         : isCpu
-          ? "Đang chạy trên CPU: nên đọc từng đoạn dưới 150 ký tự để hoàn tất nhanh trong 15–30 giây."
+          ? "Đang chạy trên CPU: hệ thống tự chia đoạn ≤90 ký tự và chờ tối đa 300 giây/đoạn để chạy mượt mà."
           : undefined,
     });
   }

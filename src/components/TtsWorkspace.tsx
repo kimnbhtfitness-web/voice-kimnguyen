@@ -82,10 +82,11 @@ interface BatchProgress {
 const SAMPLE_VIETNAMESE_SCRIPT =
   "Chào mừng bạn quay trở lại với bản tin công nghệ buổi sáng nay. Trong 5 phút tới, chúng ta sẽ cùng điểm qua 3 xu hướng AI nổi bật nhất giúp tiết kiệm 50% thời gian làm việc mỗi ngày, đặc biệt là ứng dụng giọng nói tự nhiên cho video và podcast cá nhân.";
 
-const LOCAL_CHUNK_TIMEOUT_MS = 110_000;
+const LOCAL_CPU_CHUNK_TIMEOUT_MS = 300_000;
+const LOCAL_GPU_CHUNK_TIMEOUT_MS = 120_000;
 const CLOUD_CHUNK_TIMEOUT_MS = 45_000;
 const OPTIMIZE_SECTION_TIMEOUT_MS = 28_000;
-const LOCAL_SLOW_WARNING_SEC = 55;
+const LOCAL_SLOW_WARNING_SEC = 75;
 
 export function TtsWorkspace({
   profiles,
@@ -123,7 +124,9 @@ export function TtsWorkspace({
   const [selfCheckItems, setSelfCheckItems] = useState<SystemCheckItem[]>([]);
 
   const abortControllerRef = useRef<AbortController | null>(null);
-  const abortReasonRef = useRef<"user" | "partial" | "timeout" | null>(null);
+  const abortReasonRef = useRef<"user" | "partial" | "timeout" | "server_error" | null>(null);
+  const polledServerErrorRef = useRef<string | null>(null);
+  const seenActivePollForChunkRef = useRef<boolean>(false);
   const liveLocalStatusRef = useRef<LocalJobStatus | null>(null);
   const elapsedSecRef = useRef(0);
   const chunkStartMsRef = useRef(0);
@@ -144,7 +147,7 @@ export function TtsWorkspace({
   );
 
   const chunkLimitForEngine = useMemo(() => {
-    if (isLocalProfile) return isLocalCpu ? 135 : 230;
+    if (isLocalProfile) return isLocalCpu ? 90 : 230;
     if (isGeminiProfile) return 900;
     return 1800;
   }, [isLocalProfile, isLocalCpu, isGeminiProfile]);
@@ -193,16 +196,42 @@ export function TtsWorkspace({
     return () => window.clearInterval(timer);
   }, [isGenerating]);
 
-  // Poll Local AI server GET /status every 1.5s while generating offline audio
+  // Poll Local AI server GET /status every 1.5s while generating offline audio;
+  // immediately abort and surface verbatim server error if server reports an error state
   useEffect(() => {
     if (!isGenerating || !isLocalProfile) return;
     let active = true;
 
     const poll = async () => {
       const status = await pollLocalServerStatus(localConfig.url);
-      if (active && status) {
-        liveLocalStatusRef.current = status;
-        setLiveLocalStatus(status);
+      if (!active || !status) return;
+      liveLocalStatusRef.current = status;
+      setLiveLocalStatus(status);
+
+      const normalizedStage = (status.stage || "").toLowerCase();
+      if (status.busy || (normalizedStage && normalizedStage !== "error" && normalizedStage !== "failed" && normalizedStage !== "idle")) {
+        seenActivePollForChunkRef.current = true;
+      }
+
+      const isErrorState =
+        normalizedStage === "error" ||
+        normalizedStage === "failed" ||
+        (typeof status.lastError === "string" && status.lastError.trim().length > 0 && !status.busy);
+
+      const chunkStartedSec = chunkStartMsRef.current / 1000;
+      const isFreshForCurrentChunk =
+        seenActivePollForChunkRef.current ||
+        (typeof status.startedAt === "number" && status.startedAt >= chunkStartedSec - 2) ||
+        Date.now() - chunkStartMsRef.current >= 2500;
+
+      if (isErrorState && isFreshForCurrentChunk && abortControllerRef.current && !abortReasonRef.current) {
+        const verbatimServerError =
+          (typeof status.lastError === "string" && status.lastError.trim()) ||
+          (typeof status.message === "string" && status.message.trim()) ||
+          "Máy chủ Local trả về trạng thái lỗi.";
+        polledServerErrorRef.current = verbatimServerError;
+        abortReasonRef.current = "server_error";
+        abortControllerRef.current.abort();
       }
     };
 
@@ -471,7 +500,8 @@ export function TtsWorkspace({
       return;
     }
 
-    const chunks = splitScriptIntoChunks(trimmed, isLocalCpu ? 135 : 230);
+    const chunks = splitScriptIntoChunks(trimmed, isLocalCpu ? 90 : 230);
+    const localChunkTimeoutMs = isLocalCpu ? LOCAL_CPU_CHUNK_TIMEOUT_MS : LOCAL_GPU_CHUNK_TIMEOUT_MS;
     if (chunks.length === 0) return;
 
     setIsGenerating(true);
@@ -508,7 +538,7 @@ export function TtsWorkspace({
 
         let chunkBlob: Blob | null = null;
         let lastErrInfo: {
-          reason: "timeout" | "aborted" | "http_error" | "network_error" | "empty_audio";
+          reason: "timeout" | "aborted" | "http_error" | "network_error" | "empty_audio" | "server_error";
           detail?: string;
           httpStatus?: number;
         } | null = null;
@@ -517,10 +547,12 @@ export function TtsWorkspace({
           const controller = new AbortController();
           abortControllerRef.current = controller;
           abortReasonRef.current = null;
+          polledServerErrorRef.current = null;
+          seenActivePollForChunkRef.current = false;
           const timeoutId = window.setTimeout(() => {
             abortReasonRef.current = "timeout";
             controller.abort();
-          }, LOCAL_CHUNK_TIMEOUT_MS);
+          }, localChunkTimeoutMs);
 
           try {
             const formData = new FormData();
@@ -612,6 +644,17 @@ export function TtsWorkspace({
                 })
               );
               return;
+            }
+            if (isAbort && abortReasonRef.current === "server_error") {
+              lastErrInfo = {
+                reason: "server_error",
+                detail:
+                  polledServerErrorRef.current ||
+                  liveLocalStatusRef.current?.lastError ||
+                  liveLocalStatusRef.current?.message ||
+                  "Máy chủ Local trả về trạng thái lỗi.",
+              };
+              break;
             }
             lastErrInfo = {
               reason: isAbort ? "timeout" : "network_error",
@@ -1042,7 +1085,7 @@ export function TtsWorkspace({
       case "download_local_server":
         downloadTextFile("local_voice_server_v1_5.py", LOCAL_VOICE_SERVER_PY);
         setSuccessNotice(
-          "Đã tải xuống local_voice_server_v1_5.py. Hãy chép vào thư mục máy chủ, tắt cmd cũ và chạy: python local_voice_server_v1_5.py."
+          "Đã tải xuống local_voice_server_v1_5.py (bản nạp sẵn warm-up XTTS-v2 & cache .pt). Hãy chép đè vào thư mục máy chủ, tắt cmd cũ và chạy: python local_voice_server_v1_5.py."
         );
         break;
       case "switch_gemini_voice": {
@@ -1317,7 +1360,7 @@ export function TtsWorkspace({
                   <span className="font-semibold">Đoạn hiện tại đang xử lý lâu ({chunkElapsedSec}s): </span>
                   {liveLocalStatus
                     ? `Máy Local vẫn đang chạy trên ${localConnection.device || "CPU"} (${liveLocalStatus.message}). Lần đầu nạp mô hình sẽ lâu hơn các đoạn sau.`
-                    : "Máy chủ Local chưa phản hồi tiến độ (/status). Hãy kiểm tra cửa sổ cmd hoặc cập nhật lên local_voice_server_v1_5.py."}
+                    : "Máy chủ Local chưa phản hồi tiến độ (/status). Hãy kiểm tra cửa sổ cmd hoặc cập nhật lên bản mới nhất của local_voice_server_v1_5.py."}
                 </div>
               )}
             </div>
@@ -1666,7 +1709,7 @@ export function TtsWorkspace({
                 </div>
                 <p className="text-[11px] text-[#858E9E] leading-relaxed">
                   {localConnection.status === "connected"
-                    ? `Đã kết nối (${localConnection.device || "Local"}) · Tự động chia đoạn ${isLocalCpu ? "≤135" : "≤230"} ký tự để đọc video 2–10 phút không bị timeout.`
+                    ? `Đã kết nối (${localConnection.device || "Local"}) · Tự động chia đoạn ${isLocalCpu ? "≤90" : "≤230"} ký tự (timeout ${isLocalCpu ? "300s" : "120s"}/đoạn) để đọc video 2–10 phút mượt mà.`
                     : "Chưa kết nối máy chủ Local. Mở tab Cài Đặt API để tải và chạy bộ cài offline."}
                 </p>
               </div>
